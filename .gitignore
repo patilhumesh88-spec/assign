@@ -1,1 +1,0 @@
-Nothing needs to be added to the .gitignore file since the changes only include Jupyter notebook files (.ipynb) which are source code files and should be tracked in version control.
