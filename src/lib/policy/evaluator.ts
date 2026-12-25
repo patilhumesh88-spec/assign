@@ -8,6 +8,7 @@ export interface EvaluatePolicyInput {
   amountCents: number;
   rule: PolicyRuleData | null;
   recentActionTimestamps: Date[];
+  totalRequestsInWindow?: number;
   recentAllowedSpendCents: number;
   now?: Date;
 }
@@ -21,14 +22,20 @@ export interface PolicyEvaluationResult {
   projectedRollingSpendCents: number;
 }
 
+export function getMaxTotalRequestsPerMinute(
+  maxActionsPerMinute: number
+): number {
+  return Math.max(maxActionsPerMinute * 3, 15);
+}
+
 function formatUsd(cents: number): string {
   return `$${(cents / 100).toFixed(2)}`;
 }
 
 /**
  * Pure deterministic guardrail evaluator.
- * Evaluates kill switches, rule presence, amount validity, 60s loop circuit breaker,
- * per-call refund cap, and rolling cumulative spend budget.
+ * Evaluates kill switches, rule presence, amount validity, 60s loop & anti-enumeration
+ * burst breakers, per-call refund cap, and rolling cumulative spend budget.
  */
 export function evaluateRefundPolicy(
   input: EvaluatePolicyInput
@@ -41,6 +48,9 @@ export function evaluateRefundPolicy(
     const ms = ts.getTime();
     return ms >= windowStartMs && ms <= nowMs;
   }).length;
+
+  const totalRequestsInWindow =
+    input.totalRequestsInWindow ?? recentActionsInWindow;
 
   const projectedRollingSpendCents =
     input.recentAllowedSpendCents +
@@ -90,11 +100,20 @@ export function evaluateRefundPolicy(
     };
   }
 
-  if (recentActionsInWindow >= input.rule.maxActionsPerMinute) {
+  const maxTotalRequestsPerMinute = getMaxTotalRequestsPerMinute(
+    input.rule.maxActionsPerMinute
+  );
+  if (
+    recentActionsInWindow >= input.rule.maxActionsPerMinute ||
+    totalRequestsInWindow >= maxTotalRequestsPerMinute
+  ) {
+    const isBurstTrip = recentActionsInWindow < input.rule.maxActionsPerMinute;
     return {
       allowed: false,
       decision: "BLOCKED_LOOP",
-      internalReason: `Agent "${input.agentId}" reached ${recentActionsInWindow}/${input.rule.maxActionsPerMinute} actions within the last 60s (loop circuit breaker tripped).`,
+      internalReason: isBurstTrip
+        ? `Agent "${input.agentId}" reached anti-enumeration burst limit (${totalRequestsInWindow}/${maxTotalRequestsPerMinute} total requests in 60s).`
+        : `Agent "${input.agentId}" reached ${recentActionsInWindow}/${input.rule.maxActionsPerMinute} actions within the last 60s (loop circuit breaker tripped).`,
       publicReason: "Rate limit exceeded; retry later.",
       recentActionsInWindow,
       projectedRollingSpendCents,

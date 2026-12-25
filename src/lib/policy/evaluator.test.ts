@@ -182,6 +182,23 @@ describe("evaluateRefundPolicy", () => {
     expect(agentKilled.publicReason).not.toMatch(/\d/);
   });
 
+  it("trips anti-enumeration BLOCKED_LOOP when totalRequestsInWindow hits burst cap", () => {
+    const result = evaluateRefundPolicy({
+      agentId: "rogue-probe-01",
+      amountCents: 4500,
+      rule: BASE_RULE,
+      recentActionTimestamps: [],
+      totalRequestsInWindow: 15,
+      recentAllowedSpendCents: 0,
+      now,
+    });
+
+    expect(result.allowed).toBe(false);
+    expect(result.decision).toBe("BLOCKED_LOOP");
+    expect(result.internalReason).toContain("anti-enumeration burst limit");
+    expect(result.publicReason).not.toMatch(/\d/);
+  });
+
   it("evaluates the loop circuit breaker before the refund cap check", () => {
     const fiveRecent = Array.from(
       { length: 5 },

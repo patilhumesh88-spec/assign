@@ -1,5 +1,6 @@
 "use server";
 
+import { verifyAdminSession } from "@/lib/auth/admin";
 import {
   ControlPlaneError,
   recordRollbackAudit,
@@ -17,6 +18,10 @@ import {
 } from "@/lib/snapshot/service";
 
 export async function updatePolicyAction(rawInput: unknown) {
+  if (!(await verifyAdminSession())) {
+    return { ok: false as const, error: "Unauthorized" };
+  }
+
   const parsed = PolicyUpdateSchema.safeParse(rawInput);
   if (!parsed.success) {
     return {
@@ -30,7 +35,11 @@ export async function updatePolicyAction(rawInput: unknown) {
       input: parsed.data,
       actor: "dashboard-admin",
     });
-    return { ok: true as const, rule, auditEvent };
+    return {
+      ok: true as const,
+      rule: { ...rule, updatedAt: rule.updatedAt.toISOString() },
+      auditEvent: { ...auditEvent, createdAt: auditEvent.createdAt.toISOString() },
+    };
   } catch (error) {
     return {
       ok: false as const,
@@ -41,6 +50,10 @@ export async function updatePolicyAction(rawInput: unknown) {
 }
 
 export async function toggleKillSwitchAction(rawInput: unknown) {
+  if (!(await verifyAdminSession())) {
+    return { ok: false as const, error: "Unauthorized" };
+  }
+
   const parsed = KillSwitchRequestSchema.safeParse(rawInput);
   if (!parsed.success) {
     return {
@@ -68,6 +81,10 @@ export async function toggleKillSwitchAction(rawInput: unknown) {
 }
 
 export async function rollbackActionLogAction(actionLogId: string) {
+  if (!(await verifyAdminSession())) {
+    return { ok: false as const, error: "Unauthorized" };
+  }
+
   try {
     const result = await rollbackActionById(actionLogId);
     await recordRollbackAudit({
@@ -93,6 +110,10 @@ export async function rollbackActionLogAction(actionLogId: string) {
 }
 
 export async function rollbackAgentActionsAction(agentId: string) {
+  if (!(await verifyAdminSession())) {
+    return { ok: false as const, error: "Unauthorized" };
+  }
+
   try {
     const result = await rollbackAllForAgent(agentId);
     await recordRollbackAudit({

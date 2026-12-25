@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { verifyAdminAuth } from "@/lib/auth/admin";
+import { verifyAdminAuth, verifyAdminAuthOrSession } from "@/lib/auth/admin";
 import { prisma } from "@/lib/db";
 import { parseJsonBody, zodValidationError } from "@/lib/http";
 import { updatePolicyWithAudit } from "@/lib/policy/admin-service";
@@ -7,7 +7,10 @@ import { PolicyUpdateSchema } from "@/lib/policy/schemas";
 
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+export async function GET(request: Request) {
+  const authError = await verifyAdminAuthOrSession(request);
+  if (authError) return authError;
+
   const rule = await prisma.policyRule.findFirst({
     where: { active: true },
     orderBy: { id: "asc" },

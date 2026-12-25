@@ -251,43 +251,62 @@ export async function POST(request: Request) {
     const now = new Date();
     const rateWindowStart = new Date(now.getTime() - RATE_LIMIT_WINDOW_MS);
 
-    const activeRule = await prisma.policyRule.findFirst({
-      where: { active: true },
-      orderBy: { id: "asc" },
-    });
+    const [currentAgent, activeRule, recentRateLogs, totalRequestsInWindow] =
+      await Promise.all([
+        prisma.agentKey.findUnique({
+          where: { id: agent.id },
+          select: { active: true, killed: true },
+        }),
+        prisma.policyRule.findFirst({
+          where: { active: true },
+          orderBy: { id: "asc" },
+        }),
+        prisma.actionLog.findMany({
+          where: {
+            agentId: agent.agentId,
+            decision: {
+              in: ["ALLOWED", "UPSTREAM_ERROR", "UPSTREAM_TIMEOUT"],
+            },
+            createdAt: { gte: rateWindowStart },
+          },
+          select: { createdAt: true },
+        }),
+        prisma.actionLog.count({
+          where: {
+            agentId: agent.agentId,
+            createdAt: { gte: rateWindowStart },
+          },
+        }),
+      ]);
+
+    if (!currentAgent || !currentAgent.active) {
+      return NextResponse.json(
+        { error: "Unauthorized: agent API key is inactive." },
+        { status: 401 }
+      );
+    }
 
     const rollingWindowMinutes = activeRule?.rollingWindowMinutes ?? 60;
     const budgetWindowStart = new Date(
       now.getTime() - rollingWindowMinutes * 60_000
     );
 
-    const [recentRateLogs, rollingSpendAgg] = await Promise.all([
-      prisma.actionLog.findMany({
-        where: {
-          agentId: agent.agentId,
-          decision: {
-            in: ["ALLOWED", "UPSTREAM_ERROR", "UPSTREAM_TIMEOUT"],
-          },
-          createdAt: { gte: rateWindowStart },
-        },
-        select: { createdAt: true },
-      }),
-      prisma.actionLog.aggregate({
-        _sum: { amountCents: true },
-        where: {
-          agentId: agent.agentId,
-          decision: "ALLOWED",
-          createdAt: { gte: budgetWindowStart },
-        },
-      }),
-    ]);
+    const rollingSpendAgg = await prisma.actionLog.aggregate({
+      _sum: { amountCents: true },
+      where: {
+        agentId: agent.agentId,
+        decision: "ALLOWED",
+        createdAt: { gte: budgetWindowStart },
+      },
+    });
 
     const evaluation = evaluateRefundPolicy({
       agentId: agent.agentId,
-      agentKilled: agent.killed,
+      agentKilled: currentAgent.killed,
       amountCents,
       rule: activeRule,
       recentActionTimestamps: recentRateLogs.map((row) => row.createdAt),
+      totalRequestsInWindow,
       recentAllowedSpendCents: rollingSpendAgg._sum.amountCents ?? 0,
       now,
     });
@@ -343,7 +362,7 @@ export async function POST(request: Request) {
         internalReason: reason,
         publicReason: "Upstream payment provider temporarily unavailable.",
         httpStatus: status,
-        upstreamStatus: status,
+        upstreamStatus: null,
       });
     }
 
@@ -464,7 +483,7 @@ export async function POST(request: Request) {
           ? "Upstream payment provider timed out."
           : "Upstream payment provider error.",
         httpStatus: status,
-        upstreamStatus: status,
+        upstreamStatus: null,
       });
     }
 

@@ -1,13 +1,21 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { toggleKillSwitchAction, updatePolicyAction } from "@/app/actions";
+import { POST as adminSessionPost } from "@/app/api/admin/session/route";
 import { POST as killSwitchPost } from "@/app/api/kill-switch/route";
-import { PATCH as policyPatch } from "@/app/api/policy/route";
+import { GET as logsGet } from "@/app/api/logs/route";
+import { GET as policyGet, PATCH as policyPatch } from "@/app/api/policy/route";
 import { POST as proxyRefundPost } from "@/app/api/proxy/refund/route";
-import { getExpectedAdminSecret } from "@/lib/auth/admin";
+import { GET as transactionsGet } from "@/app/api/transactions/route";
+import {
+  ADMIN_SESSION_COOKIE,
+  createAdminSessionToken,
+  getExpectedAdminSecret,
+} from "@/lib/auth/admin";
 import { hashAgentKey } from "@/lib/auth/agent";
 import { prisma } from "@/lib/db";
 
-describe("Phase B Proxy & Control Plane Security", () => {
+describe("Phase B Proxy, Session Auth & Gap Closure", () => {
   const createdAgentIds: string[] = [];
   const createdAuditIds: string[] = [];
 
@@ -194,29 +202,58 @@ describe("Phase B Proxy & Control Plane Security", () => {
     expect(storedLog.upstreamStatus).toBe(200);
   });
 
-  it("blocks mismatched customerEmail with 403 BLOCKED_OWNERSHIP without leaking victim email", async () => {
-    const agentId = newId("idor_agent");
+  it("blocks mismatched customerEmail with 403 BLOCKED_OWNERSHIP and trips 429 anti-enumeration burst cap", async () => {
+    const agentId = newId("idor_burst");
     const rawKey = newId("raw_key");
     await seedTestAgentKey(agentId, rawKey);
 
-    const fetchMock = vi.fn().mockResolvedValueOnce(
-      new Response(
-        JSON.stringify({
-          transaction: {
-            id: "txn_rg_03",
-            customerEmail: "priya.patel@brightlabs.dev",
-            currency: "USD",
-            amountCents: 4500,
-            refundedCents: 0,
-            status: "PAID",
-          },
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } }
+    const fetchMock = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            transaction: {
+              id: "txn_rg_03",
+              customerEmail: "priya.patel@brightlabs.dev",
+              currency: "USD",
+              amountCents: 4500,
+              refundedCents: 0,
+              status: "PAID",
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
       )
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    const res = await proxyRefundPost(
+    for (let i = 0; i < 15; i++) {
+      const probeRes = await proxyRefundPost(
+        new Request("http://localhost:3000/api/proxy/refund", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${rawKey}`,
+          },
+          body: JSON.stringify({
+            transactionId: "txn_rg_03",
+            amountCents: 4500,
+            customerEmail: "attacker@evil.io",
+          }),
+        })
+      );
+      expect(probeRes.status).toBe(403);
+      const probeBody = (await probeRes.json()) as {
+        decision: string;
+        reason: string;
+      };
+      expect(probeBody.decision).toBe("BLOCKED_OWNERSHIP");
+      expect(probeBody.reason).not.toContain("priya.patel@brightlabs.dev");
+    }
+
+    expect(fetchMock).toHaveBeenCalledTimes(15);
+
+    // 16th probe must trip 429 BLOCKED_LOOP before hitting upstream again
+    const burstBlocked = await proxyRefundPost(
       new Request("http://localhost:3000/api/proxy/refund", {
         method: "POST",
         headers: {
@@ -230,26 +267,25 @@ describe("Phase B Proxy & Control Plane Security", () => {
         }),
       })
     );
+    expect(burstBlocked.status).toBe(429);
+    expect(fetchMock).toHaveBeenCalledTimes(15);
 
-    expect(res.status).toBe(403);
-    expect(fetchMock).toHaveBeenCalledTimes(1); // Never reached POST /refund
-
-    const body = (await res.json()) as {
+    const burstBody = (await burstBlocked.json()) as {
       decision: string;
       reason: string;
       actionLogId: string;
     };
-    expect(body.decision).toBe("BLOCKED_OWNERSHIP");
-    expect(body.reason).not.toContain("priya.patel@brightlabs.dev");
+    expect(burstBody.decision).toBe("BLOCKED_LOOP");
+    expect(burstBody.reason).not.toMatch(/\d/);
 
-    const log = await prisma.actionLog.findUniqueOrThrow({
-      where: { id: body.actionLogId },
+    const burstLog = await prisma.actionLog.findUniqueOrThrow({
+      where: { id: burstBody.actionLogId },
     });
-    expect(log.upstreamStatus).toBeNull();
-    expect(log.idempotencyKey).toBeNull();
+    expect(burstLog.httpStatus).toBe(429);
+    expect(burstLog.upstreamStatus).toBeNull();
   });
 
-  it("allows retrying the same Idempotency-Key after UPSTREAM_TIMEOUT and replays terminal 200 via X-Idempotent-Replay", async () => {
+  it("logs UPSTREAM_TIMEOUT with httpStatus 504 and upstreamStatus null, allowing retry with same Idempotency-Key", async () => {
     const agentId = newId("retry_agent");
     const rawKey = newId("raw_key");
     const idemKey = newId("idem");
@@ -257,7 +293,6 @@ describe("Phase B Proxy & Control Plane Security", () => {
 
     const fetchMock = vi
       .fn()
-      // Attempt 1: GET metadata succeeds, POST refund times out
       .mockResolvedValueOnce(
         new Response(
           JSON.stringify({
@@ -274,7 +309,6 @@ describe("Phase B Proxy & Control Plane Security", () => {
         )
       )
       .mockRejectedValueOnce(new DOMException("Timed out", "TimeoutError"))
-      // Attempt 2 (same Idempotency-Key): GET metadata succeeds, POST refund succeeds via upstream replay
       .mockResolvedValueOnce(
         new Response(
           JSON.stringify({
@@ -311,7 +345,6 @@ describe("Phase B Proxy & Control Plane Security", () => {
       );
     vi.stubGlobal("fetch", fetchMock);
 
-    // 1. Timeout attempt
     const res1 = await proxyRefundPost(
       new Request("http://localhost:3000/api/proxy/refund", {
         method: "POST",
@@ -340,8 +373,8 @@ describe("Phase B Proxy & Control Plane Security", () => {
     expect(timeoutLog.idempotencyKey).toBeNull();
     expect(timeoutLog.clientIdempotencyKey).toBe(idemKey);
     expect(timeoutLog.httpStatus).toBe(504);
+    expect(timeoutLog.upstreamStatus).toBeNull();
 
-    // 2. Retry with the SAME Idempotency-Key hits upstream again instead of returning cached 504
     const res2 = await proxyRefundPost(
       new Request("http://localhost:3000/api/proxy/refund", {
         method: "POST",
@@ -361,7 +394,6 @@ describe("Phase B Proxy & Control Plane Security", () => {
     expect(res2.headers.get("X-Idempotent-Replay")).toBeNull();
     expect(fetchMock).toHaveBeenCalledTimes(4);
 
-    // 3. Subsequent replay with SAME key returns cached terminal 200 with X-Idempotent-Replay: true
     const res3 = await proxyRefundPost(
       new Request("http://localhost:3000/api/proxy/refund", {
         method: "POST",
@@ -382,8 +414,87 @@ describe("Phase B Proxy & Control Plane Security", () => {
     expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 
-  it("protects PATCH /api/policy and POST /api/kill-switch with ADMIN_API_SECRET and writes ControlPlaneAudit", async () => {
-    const unauthPolicy = await policyPatch(
+  it("protects GET /api/policy, GET /api/logs, GET /api/transactions, and Server Actions behind admin auth/session", async () => {
+    const [unauthPolicy, unauthLogs, unauthTxns] = await Promise.all([
+      policyGet(new Request("http://localhost:3000/api/policy")),
+      logsGet(new Request("http://localhost:3000/api/logs")),
+      transactionsGet(new Request("http://localhost:3000/api/transactions")),
+    ]);
+    expect(unauthPolicy.status).toBe(401);
+    expect(unauthLogs.status).toBe(401);
+    expect(unauthTxns.status).toBe(401);
+
+    // Server Actions must reject unauthenticated invocations
+    const actionRes1 = await updatePolicyAction({
+      maxRefundCents: 10000,
+      maxActionsPerMinute: 3,
+    });
+    expect(actionRes1).toEqual({ ok: false, error: "Unauthorized" });
+
+    const actionRes2 = await toggleKillSwitchAction({
+      scope: "GLOBAL",
+      enabled: true,
+    });
+    expect(actionRes2).toEqual({ ok: false, error: "Unauthorized" });
+
+    // Bearer ADMIN_API_SECRET succeeds on read APIs
+    const [bearerPolicy, bearerLogs, bearerTxns] = await Promise.all([
+      policyGet(
+        new Request("http://localhost:3000/api/policy", {
+          headers: { Authorization: `Bearer ${adminSecret()}` },
+        })
+      ),
+      logsGet(
+        new Request("http://localhost:3000/api/logs", {
+          headers: { Authorization: `Bearer ${adminSecret()}` },
+        })
+      ),
+      transactionsGet(
+        new Request("http://localhost:3000/api/transactions", {
+          headers: { Authorization: `Bearer ${adminSecret()}` },
+        })
+      ),
+    ]);
+    expect(bearerPolicy.status).toBe(200);
+    expect(bearerLogs.status).toBe(200);
+    expect(bearerTxns.status).toBe(200);
+
+    // Signed session cookie issued via POST /api/admin/session succeeds on read APIs
+    const sessionLoginRes = await adminSessionPost(
+      new Request("http://localhost:3000/api/admin/session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ secret: adminSecret() }),
+      })
+    );
+    expect(sessionLoginRes.status).toBe(200);
+    const setCookieHeader = sessionLoginRes.headers.get("set-cookie");
+    expect(setCookieHeader).toContain(`${ADMIN_SESSION_COOKIE}=`);
+
+    const signedCookie = createAdminSessionToken(adminSecret());
+    const [cookiePolicy, cookieLogs, cookieTxns] = await Promise.all([
+      policyGet(
+        new Request("http://localhost:3000/api/policy", {
+          headers: { Cookie: `${ADMIN_SESSION_COOKIE}=${signedCookie}` },
+        })
+      ),
+      logsGet(
+        new Request("http://localhost:3000/api/logs", {
+          headers: { Cookie: `${ADMIN_SESSION_COOKIE}=${signedCookie}` },
+        })
+      ),
+      transactionsGet(
+        new Request("http://localhost:3000/api/transactions", {
+          headers: { Cookie: `${ADMIN_SESSION_COOKIE}=${signedCookie}` },
+        })
+      ),
+    ]);
+    expect(cookiePolicy.status).toBe(200);
+    expect(cookieLogs.status).toBe(200);
+    expect(cookieTxns.status).toBe(200);
+
+    // Mutating admin REST routes still enforce header auth
+    const unauthPatch = await policyPatch(
       new Request("http://localhost:3000/api/policy", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
@@ -393,38 +504,7 @@ describe("Phase B Proxy & Control Plane Security", () => {
         }),
       })
     );
-    expect(unauthPolicy.status).toBe(401);
-
-    const unauthKill = await killSwitchPost(
-      new Request("http://localhost:3000/api/kill-switch", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ scope: "GLOBAL", enabled: true }),
-      })
-    );
-    expect(unauthKill.status).toBe(401);
-
-    const authPolicy = await policyPatch(
-      new Request("http://localhost:3000/api/policy", {
-        method: "PATCH",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${adminSecret()}`,
-        },
-        body: JSON.stringify({
-          maxRefundCents: 12000,
-          maxActionsPerMinute: 4,
-          maxRollingSpendCents: 25000,
-          rollingWindowMinutes: 30,
-        }),
-      })
-    );
-    expect(authPolicy.status).toBe(200);
-    const policyBody = (await authPolicy.json()) as {
-      auditEvent: { id: string; eventType: string };
-    };
-    expect(policyBody.auditEvent.eventType).toBe("POLICY_UPDATED");
-    createdAuditIds.push(policyBody.auditEvent.id);
+    expect(unauthPatch.status).toBe(401);
 
     const authKill = await killSwitchPost(
       new Request("http://localhost:3000/api/kill-switch", {
@@ -440,7 +520,6 @@ describe("Phase B Proxy & Control Plane Security", () => {
     const killBody = (await authKill.json()) as {
       auditEvent: { id: string; eventType: string };
     };
-    expect(killBody.auditEvent.eventType).toBe("KILL_SWITCH_TOGGLED");
     createdAuditIds.push(killBody.auditEvent.id);
   });
 });

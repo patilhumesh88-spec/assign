@@ -7,6 +7,7 @@ export interface PolicyRuleDTO {
   rollingWindowMinutes: number;
   globalKillSwitch: boolean;
   active: boolean;
+  updatedAt?: string;
 }
 
 export interface MockRefundDTO {

@@ -48,4 +48,4 @@ next-env.d.ts
 *.db-shm
 
 # local repomix dump
-repomix-output.xml
+repomix-*.xml

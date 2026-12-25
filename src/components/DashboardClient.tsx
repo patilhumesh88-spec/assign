@@ -107,7 +107,11 @@ export function DashboardClient({
         nextCursor: string | null;
         totalCount: number;
       };
-      setLogs((prev) => [...prev, ...data.logs]);
+      setLogs((prev) => {
+        const seen = new Set(prev.map((item) => item.id));
+        const incoming = data.logs.filter((item) => !seen.has(item.id));
+        return [...prev, ...incoming];
+      });
       setNextCursor(data.nextCursor);
       setTotalCount(data.totalCount);
     } catch (error) {

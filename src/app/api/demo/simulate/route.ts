@@ -1,5 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { POST as proxyRefundPost } from "@/app/api/proxy/refund/route";
+import { verifyAdminAuthOrSession } from "@/lib/auth/admin";
 import { parseJsonBody, zodValidationError } from "@/lib/http";
 
 export const dynamic = "force-dynamic";
@@ -30,6 +32,9 @@ export async function POST(request: Request) {
     );
   }
 
+  const authError = await verifyAdminAuthOrSession(request);
+  if (authError) return authError;
+
   const body = await parseJsonBody(request);
   if (!body.ok) return body.response;
 
@@ -39,9 +44,6 @@ export async function POST(request: Request) {
   }
 
   const devToken = DEV_AGENT_TOKENS[parsed.data.agentId];
-  const baseUrl =
-    process.env.UPSTREAM_STRIPE_BASE_URL?.trim() || "http://127.0.0.1:3000";
-
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     Authorization: `Bearer ${devToken}`,
@@ -53,30 +55,16 @@ export async function POST(request: Request) {
     headers["Idempotency-Key"] = parsed.data.idempotencyKey;
   }
 
-  try {
-    const proxyRes = await fetch(`${baseUrl}/api/proxy/refund`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        transactionId: parsed.data.transactionId,
-        amountCents: parsed.data.amountCents,
-        customerEmail: parsed.data.customerEmail,
-        currency: parsed.data.currency,
-      }),
-      signal: AbortSignal.timeout(10_000),
-    });
+  const proxyRequest = new Request("http://127.0.0.1:3000/api/proxy/refund", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      transactionId: parsed.data.transactionId,
+      amountCents: parsed.data.amountCents,
+      customerEmail: parsed.data.customerEmail,
+      currency: parsed.data.currency,
+    }),
+  });
 
-    const data: unknown = await proxyRes.json();
-    return NextResponse.json(data, { status: proxyRes.status });
-  } catch (error) {
-    return NextResponse.json(
-      {
-        error:
-          error instanceof Error
-            ? error.message
-            : "Simulator failed to reach proxy.",
-      },
-      { status: 502 }
-    );
-  }
+  return proxyRefundPost(proxyRequest);
 }

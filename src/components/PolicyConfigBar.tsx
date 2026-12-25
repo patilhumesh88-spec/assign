@@ -1,5 +1,6 @@
 "use client";
 
+import { useRouter } from "next/navigation";
 import { useState } from "react";
 import type { PolicyRuleDTO } from "./types";
 
@@ -17,11 +18,17 @@ interface PolicyConfigBarProps {
   }>;
 }
 
-export function PolicyConfigBar({
+interface PolicyRulesFormProps {
+  rule: PolicyRuleDTO | null;
+  onSavePolicy: PolicyConfigBarProps["onSavePolicy"];
+  onFeedback: (message: string | null) => void;
+}
+
+function PolicyRulesForm({
   rule,
   onSavePolicy,
-  onToggleKillSwitch,
-}: PolicyConfigBarProps) {
+  onFeedback,
+}: PolicyRulesFormProps) {
   const [capDollars, setCapDollars] = useState<string>(
     rule ? (rule.maxRefundCents / 100).toFixed(2) : "150.00"
   );
@@ -35,14 +42,10 @@ export function PolicyConfigBar({
     rule ? String(rule.rollingWindowMinutes) : "60"
   );
   const [savingRule, setSavingRule] = useState(false);
-  const [togglingKill, setTogglingKill] = useState(false);
-  const [feedback, setFeedback] = useState<string | null>(null);
-
-  const isKilled = rule?.globalKillSwitch ?? false;
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    setFeedback(null);
+    onFeedback(null);
 
     const parsedCap = Number(capDollars);
     const parsedRate = Number(rateLimit);
@@ -50,19 +53,19 @@ export function PolicyConfigBar({
     const parsedWindow = Number(rollingMinutes);
 
     if (!Number.isFinite(parsedCap) || parsedCap < 0) {
-      setFeedback("Invalid per-call cap.");
+      onFeedback("Invalid per-call cap.");
       return;
     }
     if (!Number.isInteger(parsedRate) || parsedRate < 1) {
-      setFeedback("Rate limit must be an integer >= 1.");
+      onFeedback("Rate limit must be an integer >= 1.");
       return;
     }
     if (!Number.isFinite(parsedRolling) || parsedRolling < 0) {
-      setFeedback("Invalid rolling spend budget.");
+      onFeedback("Invalid rolling spend budget.");
       return;
     }
     if (!Number.isInteger(parsedWindow) || parsedWindow < 1) {
-      setFeedback("Rolling window must be >= 1 min.");
+      onFeedback("Rolling window must be >= 1 min.");
       return;
     }
 
@@ -74,11 +77,101 @@ export function PolicyConfigBar({
         maxRollingSpendCents: Math.round(parsedRolling * 100),
         rollingWindowMinutes: parsedWindow,
       });
-      setFeedback(res.ok ? "Saved" : (res.error ?? "Failed to update policy."));
+      onFeedback(
+        res.ok ? "Saved" : (res.error ?? "Failed to update policy.")
+      );
     } finally {
       setSavingRule(false);
     }
   }
+
+  return (
+    <form onSubmit={handleSubmit} className="flex flex-wrap items-end gap-2.5">
+      <label className="flex flex-col gap-1">
+        <span className="text-[11px] font-medium uppercase tracking-wider text-slate-500">
+          Cap ($)
+        </span>
+        <input
+          type="number"
+          min={0}
+          step="0.01"
+          aria-label="Max Refund Cap ($)"
+          value={capDollars}
+          onChange={(e) => setCapDollars(e.target.value)}
+          className="w-24 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-sm text-slate-950 focus:border-slate-900 focus:outline-none"
+        />
+      </label>
+
+      <label className="flex flex-col gap-1">
+        <span className="text-[11px] font-medium uppercase tracking-wider text-slate-500">
+          Calls / 60s
+        </span>
+        <input
+          type="number"
+          min={1}
+          step="1"
+          aria-label="Rate Limit (calls / 60s)"
+          value={rateLimit}
+          onChange={(e) => setRateLimit(e.target.value)}
+          className="w-20 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-sm text-slate-950 focus:border-slate-900 focus:outline-none"
+        />
+      </label>
+
+      <label className="flex flex-col gap-1">
+        <span className="text-[11px] font-medium uppercase tracking-wider text-slate-500">
+          Rolling ($)
+        </span>
+        <input
+          type="number"
+          min={0}
+          step="0.01"
+          aria-label="Rolling Spend Budget ($)"
+          value={rollingDollars}
+          onChange={(e) => setRollingDollars(e.target.value)}
+          className="w-24 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-sm text-slate-950 focus:border-slate-900 focus:outline-none"
+        />
+      </label>
+
+      <label className="flex flex-col gap-1">
+        <span className="text-[11px] font-medium uppercase tracking-wider text-slate-500">
+          Window (m)
+        </span>
+        <input
+          type="number"
+          min={1}
+          step="1"
+          aria-label="Rolling Window (minutes)"
+          value={rollingMinutes}
+          onChange={(e) => setRollingMinutes(e.target.value)}
+          className="w-20 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-sm text-slate-950 focus:border-slate-900 focus:outline-none"
+        />
+      </label>
+
+      <button
+        type="submit"
+        disabled={savingRule}
+        className="rounded-md bg-slate-950 px-3.5 py-1.5 text-sm font-medium text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        {savingRule ? "Saving..." : "Save Rules"}
+      </button>
+    </form>
+  );
+}
+
+export function PolicyConfigBar({
+  rule,
+  onSavePolicy,
+  onToggleKillSwitch,
+}: PolicyConfigBarProps) {
+  const router = useRouter();
+  const [togglingKill, setTogglingKill] = useState(false);
+  const [locking, setLocking] = useState(false);
+  const [feedback, setFeedback] = useState<string | null>(null);
+
+  const isKilled = rule?.globalKillSwitch ?? false;
+  const formSyncKey = rule
+    ? `${rule.id}:${rule.updatedAt ?? ""}:${rule.maxRefundCents}:${rule.maxActionsPerMinute}:${rule.maxRollingSpendCents}:${rule.rollingWindowMinutes}`
+    : "empty";
 
   async function handleKillToggle() {
     setTogglingKill(true);
@@ -90,6 +183,16 @@ export function PolicyConfigBar({
       }
     } finally {
       setTogglingKill(false);
+    }
+  }
+
+  async function handleLock() {
+    setLocking(true);
+    try {
+      await fetch("/api/admin/session", { method: "DELETE" });
+      router.refresh();
+    } finally {
+      setLocking(false);
     }
   }
 
@@ -132,75 +235,12 @@ export function PolicyConfigBar({
         </div>
 
         <div className="flex flex-wrap items-end gap-3">
-          <form onSubmit={handleSubmit} className="flex flex-wrap items-end gap-2.5">
-            <label className="flex flex-col gap-1">
-              <span className="text-[11px] font-medium uppercase tracking-wider text-slate-500">
-                Cap ($)
-              </span>
-              <input
-                type="number"
-                min={0}
-                step="0.01"
-                aria-label="Max Refund Cap ($)"
-                value={capDollars}
-                onChange={(e) => setCapDollars(e.target.value)}
-                className="w-24 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-sm text-slate-950 focus:border-slate-900 focus:outline-none"
-              />
-            </label>
-
-            <label className="flex flex-col gap-1">
-              <span className="text-[11px] font-medium uppercase tracking-wider text-slate-500">
-                Calls / 60s
-              </span>
-              <input
-                type="number"
-                min={1}
-                step="1"
-                aria-label="Rate Limit (calls / 60s)"
-                value={rateLimit}
-                onChange={(e) => setRateLimit(e.target.value)}
-                className="w-20 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-sm text-slate-950 focus:border-slate-900 focus:outline-none"
-              />
-            </label>
-
-            <label className="flex flex-col gap-1">
-              <span className="text-[11px] font-medium uppercase tracking-wider text-slate-500">
-                Rolling ($)
-              </span>
-              <input
-                type="number"
-                min={0}
-                step="0.01"
-                aria-label="Rolling Spend Budget ($)"
-                value={rollingDollars}
-                onChange={(e) => setRollingDollars(e.target.value)}
-                className="w-24 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-sm text-slate-950 focus:border-slate-900 focus:outline-none"
-              />
-            </label>
-
-            <label className="flex flex-col gap-1">
-              <span className="text-[11px] font-medium uppercase tracking-wider text-slate-500">
-                Window (m)
-              </span>
-              <input
-                type="number"
-                min={1}
-                step="1"
-                aria-label="Rolling Window (minutes)"
-                value={rollingMinutes}
-                onChange={(e) => setRollingMinutes(e.target.value)}
-                className="w-20 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-sm text-slate-950 focus:border-slate-900 focus:outline-none"
-              />
-            </label>
-
-            <button
-              type="submit"
-              disabled={savingRule}
-              className="rounded-md bg-slate-950 px-3.5 py-1.5 text-sm font-medium text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {savingRule ? "Saving..." : "Save Rules"}
-            </button>
-          </form>
+          <PolicyRulesForm
+            key={formSyncKey}
+            rule={rule}
+            onSavePolicy={onSavePolicy}
+            onFeedback={setFeedback}
+          />
 
           <button
             type="button"
@@ -217,6 +257,15 @@ export function PolicyConfigBar({
               : isKilled
                 ? "Disable Kill Switch"
                 : "Global Kill Switch"}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleLock}
+            disabled={locking}
+            className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:border-slate-900 hover:text-slate-950 disabled:opacity-50"
+          >
+            {locking ? "..." : "Lock"}
           </button>
 
           {feedback && (

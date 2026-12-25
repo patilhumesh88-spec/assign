@@ -1,11 +1,22 @@
-import { prisma } from "@/lib/db";
+import { AdminLoginGate } from "@/components/AdminLoginGate";
 import { DashboardClient } from "@/components/DashboardClient";
+import { getExpectedAdminSecret, verifyAdminSession } from "@/lib/auth/admin";
+import { prisma } from "@/lib/db";
 
 export const dynamic = "force-dynamic";
 
 const INITIAL_LOG_PAGE_SIZE = 50;
 
 export default async function HomePage() {
+  const isAuthenticated = await verifyAdminSession();
+  if (!isAuthenticated) {
+    const devSecretHint =
+      process.env.NODE_ENV !== "production"
+        ? (getExpectedAdminSecret() ?? undefined)
+        : undefined;
+    return <AdminLoginGate devSecretHint={devSecretHint} />;
+  }
+
   const [rule, transactions, rawLogs, totalCount, controlEvents] =
     await Promise.all([
       prisma.policyRule.findFirst({
@@ -38,7 +49,14 @@ export default async function HomePage() {
 
   return (
     <DashboardClient
-      initialRule={rule}
+      initialRule={
+        rule
+          ? {
+              ...rule,
+              updatedAt: rule.updatedAt.toISOString(),
+            }
+          : null
+      }
       initialTransactions={transactions.map((txn) => ({
         id: txn.id,
         customerEmail: txn.customerEmail,
