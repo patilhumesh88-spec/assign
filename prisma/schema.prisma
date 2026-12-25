@@ -1,0 +1,50 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model MockTransaction {
+  id            String   @id @default(cuid())
+  customerEmail String
+  amountCents   Int
+  status        String   @default("PAID")
+  updatedAt     DateTime @updatedAt
+}
+
+model PolicyRule {
+  id                  String  @id @default(cuid())
+  name                String  @unique
+  maxRefundCents      Int     @default(15000)
+  maxActionsPerMinute Int     @default(5)
+  active              Boolean @default(true)
+}
+
+model ActionLog {
+  id          String          @id @default(cuid())
+  agentId     String
+  endpoint    String
+  payloadJson String
+  decision    String
+  reason      String
+  rolledBack  Boolean         @default(false)
+  createdAt   DateTime        @default(now())
+  snapshots   StateSnapshot[]
+
+  @@index([agentId, createdAt])
+}
+
+model StateSnapshot {
+  id              String    @id @default(cuid())
+  actionLogId     String
+  actionLog       ActionLog @relation(fields: [actionLogId], references: [id], onDelete: Cascade)
+  targetTable     String
+  targetRecordId  String
+  beforeStateJson String
+  afterStateJson  String?
+
+  @@index([actionLogId])
+}
