@@ -1,6 +1,29 @@
+import { createHash } from "node:crypto";
 import { PrismaClient } from "@prisma/client";
 
 const prisma = new PrismaClient();
+
+function hashKey(rawKey: string): string {
+  return createHash("sha256").update(rawKey, "utf8").digest("hex");
+}
+
+const DEV_AGENT_KEYS = [
+  {
+    agentId: "support-agent-01",
+    name: "Support Refund Agent",
+    rawKey: "rg_agent_support_01",
+  },
+  {
+    agentId: "rogue-agent-01",
+    name: "Rogue Policy Test Agent",
+    rawKey: "rg_agent_rogue_01",
+  },
+  {
+    agentId: "rogue-loop-01",
+    name: "Rogue Loop Test Agent",
+    rawKey: "rg_agent_loop_01",
+  },
+] as const;
 
 const SAMPLE_TRANSACTIONS = [
   { id: "txn_rg_01", customerEmail: "alice.chen@acme.io", amountCents: 2500 },
@@ -16,20 +39,50 @@ const SAMPLE_TRANSACTIONS = [
 ] as const;
 
 async function main() {
+  await prisma.controlPlaneAudit.deleteMany();
+  await prisma.stateSnapshot.deleteMany();
+  await prisma.actionLog.deleteMany();
+  await prisma.mockRefund.deleteMany();
+
   await prisma.policyRule.upsert({
     where: { name: "default-refund-guard" },
     update: {
       maxRefundCents: 15000,
       maxActionsPerMinute: 5,
+      maxRollingSpendCents: 30000,
+      rollingWindowMinutes: 60,
+      globalKillSwitch: false,
       active: true,
     },
     create: {
       name: "default-refund-guard",
       maxRefundCents: 15000,
       maxActionsPerMinute: 5,
+      maxRollingSpendCents: 30000,
+      rollingWindowMinutes: 60,
+      globalKillSwitch: false,
       active: true,
     },
   });
+
+  for (const key of DEV_AGENT_KEYS) {
+    await prisma.agentKey.upsert({
+      where: { agentId: key.agentId },
+      update: {
+        name: key.name,
+        keyHash: hashKey(key.rawKey),
+        active: true,
+        killed: false,
+      },
+      create: {
+        agentId: key.agentId,
+        name: key.name,
+        keyHash: hashKey(key.rawKey),
+        active: true,
+        killed: false,
+      },
+    });
+  }
 
   for (const txn of SAMPLE_TRANSACTIONS) {
     await prisma.mockTransaction.upsert({
@@ -37,19 +90,23 @@ async function main() {
       update: {
         customerEmail: txn.customerEmail,
         amountCents: txn.amountCents,
+        currency: "USD",
+        refundedCents: 0,
         status: "PAID",
       },
       create: {
         id: txn.id,
         customerEmail: txn.customerEmail,
         amountCents: txn.amountCents,
+        currency: "USD",
+        refundedCents: 0,
         status: "PAID",
       },
     });
   }
 
   console.log(
-    `Seeded 1 PolicyRule and ${SAMPLE_TRANSACTIONS.length} MockTransaction rows.`
+    `Seeded 1 PolicyRule, ${DEV_AGENT_KEYS.length} AgentKey(s), and ${SAMPLE_TRANSACTIONS.length} MockTransaction rows.`
   );
 }
 

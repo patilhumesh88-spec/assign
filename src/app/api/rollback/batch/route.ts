@@ -1,11 +1,16 @@
 import { NextResponse } from "next/server";
+import { verifyAdminAuth } from "@/lib/auth/admin";
 import { parseJsonBody, zodValidationError } from "@/lib/http";
+import { recordRollbackAudit } from "@/lib/policy/admin-service";
 import { RollbackBatchRequestSchema } from "@/lib/snapshot/schemas";
 import { RollbackError, rollbackAllForAgent } from "@/lib/snapshot/service";
 
 export const dynamic = "force-dynamic";
 
 export async function POST(request: Request) {
+  const authError = verifyAdminAuth(request);
+  if (authError) return authError;
+
   const body = await parseJsonBody(request);
   if (!body.ok) return body.response;
 
@@ -16,6 +21,16 @@ export async function POST(request: Request) {
 
   try {
     const result = await rollbackAllForAgent(parsed.data.agentId);
+    await recordRollbackAudit({
+      actor: "admin-api",
+      details: {
+        mode: "BATCH",
+        agentId: result.agentId,
+        rolledBackCount: result.rolledBackCount,
+        actionLogIds: result.actionLogIds,
+        failedCount: result.failed.length,
+      },
+    });
     return NextResponse.json(result, { status: 200 });
   } catch (error) {
     if (error instanceof RollbackError) {

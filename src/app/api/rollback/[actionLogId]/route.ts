@@ -1,12 +1,17 @@
 import { NextResponse } from "next/server";
+import { verifyAdminAuth } from "@/lib/auth/admin";
+import { recordRollbackAudit } from "@/lib/policy/admin-service";
 import { RollbackError, rollbackActionById } from "@/lib/snapshot/service";
 
 export const dynamic = "force-dynamic";
 
 export async function POST(
-  _request: Request,
+  request: Request,
   context: { params: Promise<{ actionLogId: string }> }
 ) {
+  const authError = verifyAdminAuth(request);
+  if (authError) return authError;
+
   const { actionLogId } = await context.params;
   if (!actionLogId || !actionLogId.trim()) {
     return NextResponse.json(
@@ -17,6 +22,15 @@ export async function POST(
 
   try {
     const result = await rollbackActionById(actionLogId.trim());
+    await recordRollbackAudit({
+      actor: "admin-api",
+      details: {
+        mode: "SINGLE",
+        actionLogId: result.updatedLog.id,
+        agentId: result.updatedLog.agentId,
+        restoredIds: result.restoredTransactions.map((t) => t.id),
+      },
+    });
     return NextResponse.json(
       {
         actionLog: result.updatedLog,

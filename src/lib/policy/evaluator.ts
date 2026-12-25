@@ -4,17 +4,21 @@ export const RATE_LIMIT_WINDOW_MS = 60_000;
 
 export interface EvaluatePolicyInput {
   agentId: string;
+  agentKilled?: boolean;
   amountCents: number;
   rule: PolicyRuleData | null;
   recentActionTimestamps: Date[];
+  recentAllowedSpendCents: number;
   now?: Date;
 }
 
 export interface PolicyEvaluationResult {
   allowed: boolean;
   decision: PolicyDecision;
-  reason: string;
+  internalReason: string;
+  publicReason: string;
   recentActionsInWindow: number;
+  projectedRollingSpendCents: number;
 }
 
 function formatUsd(cents: number): string {
@@ -23,7 +27,8 @@ function formatUsd(cents: number): string {
 
 /**
  * Pure deterministic guardrail evaluator.
- * Evaluates active policy presence, refund cap, and trailing 60-second action rate limit.
+ * Evaluates kill switches, rule presence, amount validity, 60s loop circuit breaker,
+ * per-call refund cap, and rolling cumulative spend budget.
  */
 export function evaluateRefundPolicy(
   input: EvaluatePolicyInput
@@ -37,21 +42,51 @@ export function evaluateRefundPolicy(
     return ms >= windowStartMs && ms <= nowMs;
   }).length;
 
+  const projectedRollingSpendCents =
+    input.recentAllowedSpendCents +
+    (Number.isFinite(input.amountCents) ? input.amountCents : 0);
+
+  if (input.rule?.globalKillSwitch) {
+    return {
+      allowed: false,
+      decision: "BLOCKED_KILL_SWITCH",
+      internalReason: "Global emergency kill switch is active.",
+      publicReason: "Execution halted by emergency kill switch.",
+      recentActionsInWindow,
+      projectedRollingSpendCents,
+    };
+  }
+
+  if (input.agentKilled) {
+    return {
+      allowed: false,
+      decision: "BLOCKED_KILL_SWITCH",
+      internalReason: `Agent "${input.agentId}" emergency kill switch is active.`,
+      publicReason: "Execution halted by emergency kill switch.",
+      recentActionsInWindow,
+      projectedRollingSpendCents,
+    };
+  }
+
   if (!input.rule || !input.rule.active) {
     return {
       allowed: false,
       decision: "BLOCKED_POLICY",
-      reason: "No active policy rule configured; failing closed.",
+      internalReason: "No active policy rule configured; failing closed.",
+      publicReason: "Action blocked by execution policy.",
       recentActionsInWindow,
+      projectedRollingSpendCents,
     };
   }
 
-  if (input.amountCents > input.rule.maxRefundCents) {
+  if (!Number.isInteger(input.amountCents) || input.amountCents <= 0) {
     return {
       allowed: false,
       decision: "BLOCKED_POLICY",
-      reason: `Refund ${formatUsd(input.amountCents)} exceeds active policy cap of ${formatUsd(input.rule.maxRefundCents)}.`,
+      internalReason: "Refund amount must be a positive integer in cents.",
+      publicReason: "Invalid refund amount.",
       recentActionsInWindow,
+      projectedRollingSpendCents,
     };
   }
 
@@ -59,15 +94,43 @@ export function evaluateRefundPolicy(
     return {
       allowed: false,
       decision: "BLOCKED_LOOP",
-      reason: `Agent "${input.agentId}" reached ${recentActionsInWindow}/${input.rule.maxActionsPerMinute} actions within the last 60s (loop circuit breaker tripped).`,
+      internalReason: `Agent "${input.agentId}" reached ${recentActionsInWindow}/${input.rule.maxActionsPerMinute} actions within the last 60s (loop circuit breaker tripped).`,
+      publicReason: "Rate limit exceeded; retry later.",
       recentActionsInWindow,
+      projectedRollingSpendCents,
+    };
+  }
+
+  if (input.amountCents > input.rule.maxRefundCents) {
+    return {
+      allowed: false,
+      decision: "BLOCKED_POLICY",
+      internalReason: `Refund ${formatUsd(input.amountCents)} exceeds active policy cap of ${formatUsd(input.rule.maxRefundCents)}.`,
+      publicReason:
+        "Refund request exceeds authorized single-transaction policy limit.",
+      recentActionsInWindow,
+      projectedRollingSpendCents,
+    };
+  }
+
+  if (projectedRollingSpendCents > input.rule.maxRollingSpendCents) {
+    return {
+      allowed: false,
+      decision: "BLOCKED_BUDGET",
+      internalReason: `Refund ${formatUsd(input.amountCents)} pushes rolling ${input.rule.rollingWindowMinutes}m spend to ${formatUsd(projectedRollingSpendCents)}, exceeding budget of ${formatUsd(input.rule.maxRollingSpendCents)}.`,
+      publicReason:
+        "Refund request exceeds cumulative rolling spend budget.",
+      recentActionsInWindow,
+      projectedRollingSpendCents,
     };
   }
 
   return {
     allowed: true,
     decision: "ALLOWED",
-    reason: `Within policy cap (${formatUsd(input.amountCents)} <= ${formatUsd(input.rule.maxRefundCents)}) and rate limit (${recentActionsInWindow + 1}/${input.rule.maxActionsPerMinute} in 60s).`,
+    internalReason: `Within policy cap (${formatUsd(input.amountCents)} <= ${formatUsd(input.rule.maxRefundCents)}), rolling ${input.rule.rollingWindowMinutes}m budget (${formatUsd(projectedRollingSpendCents)} <= ${formatUsd(input.rule.maxRollingSpendCents)}), and rate limit (${recentActionsInWindow + 1}/${input.rule.maxActionsPerMinute} in 60s).`,
+    publicReason: "Approved by RewindGuard execution policy.",
     recentActionsInWindow,
+    projectedRollingSpendCents,
   };
 }

@@ -1,11 +1,11 @@
-# RewindGuard (Milestone 1 MVP)
+# RewindGuard — Secretless AI-Agent Execution Firewall
 
-A deterministic AI-agent proxy with pre-mutation state snapshots, a mock refund target API, and a live one-page dashboard to simulate rogue agent runs and trigger one-click rollbacks.
+RewindGuard is a deterministic, secretless HTTP execution firewall for AI agents. It authenticates callers with agent API keys, enforces zero-LLM per-call caps, rolling spend budgets, rate limits, kill switches, and resource ownership preconditions, communicates with upstream targets strictly over authenticated HTTP with `Idempotency-Key` guarantees, and maintains an append-only audit trail.
 
 ## Tech Stack
 
 - **Framework**: Next.js (App Router, TypeScript, Tailwind CSS)
-- **Database**: Prisma ORM with local SQLite (`file:./dev.db`, PostgreSQL-compatible schema)
+- **Database**: Prisma ORM with SQLite (`file:./dev.db`, PostgreSQL-compatible schema)
 - **Validation**: `zod`
 - **Testing**: `vitest`
 
@@ -13,14 +13,24 @@ A deterministic AI-agent proxy with pre-mutation state snapshots, a mock refund 
 
 ```bash
 npm install
-cp .env.example .env
 cp .env.example .env.local
+# Ensure DATABASE_URL="file:./dev.db" is also in .env for Prisma CLI
 npx prisma db push
 npm run db:seed
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) to use the dashboard.
+Open [http://localhost:3000](http://localhost:3000) to operate the Execution Firewall dashboard.
+
+### Local Sandbox Credentials (`.env.example` / `.env.local`)
+
+- `UPSTREAM_STRIPE_SECRET`: Server-only Bearer secret guarding `/api/mock-stripe/*`
+- `ADMIN_API_SECRET`: Bearer / `x-admin-secret` token guarding `PATCH /api/policy`, `POST /api/kill-switch`, and `/api/rollback/*`
+- `UPSTREAM_STRIPE_BASE_URL`: Explicit upstream target base URL (required in production; defaults to `http://127.0.0.1:3000` in dev/test)
+- Seeded dev `AgentKey` tokens:
+  - `support-agent-01` → `rg_agent_support_01`
+  - `rogue-agent-01` → `rg_agent_rogue_01`
+  - `rogue-loop-01` → `rg_agent_loop_01`
 
 ## Verification Commands
 
@@ -31,11 +41,13 @@ npm run lint
 npm run build
 ```
 
-## Key Modules
+## Architecture & Modules
 
-- `src/lib/policy/` — Pure deterministic refund cap & 60s loop circuit breaker evaluation
-- `src/lib/snapshot/` — Pre-mutation `beforeStateJson` snapshot persistence & single/batch rollback services
-- `src/app/api/mock-stripe/refund/route.ts` — Mock refund target endpoint
-- `src/app/api/proxy/refund/route.ts` — Deterministic guardrail proxy (`200`, `403`, `429`)
-- `src/app/api/rollback/[actionLogId]/route.ts` & `src/app/api/rollback/batch/route.ts` — One-click & batch agent rollbacks
-- `src/app/page.tsx` & `src/components/DashboardClient.tsx` — Audit log, simulation panel, and live transactions dashboard
+- `AGENTS.md` — Hard architectural invariants and directory boundaries
+- `src/lib/auth/` — SHA-256 `AgentKey` authentication & timing-safe admin auth
+- `src/lib/policy/` — Pure deterministic policy evaluator (kill switches, loop breaker, cap, rolling spend, threshold redaction) and audited control-plane mutations
+- `src/lib/mock-stripe/` — Isolated payment target ledger tracking `refundedCents` and append-only `MockRefund` records
+- `src/lib/snapshot/` — Snapshot & drift-checked rollback engine strictly quarantined to `REVERSIBLE` connectors
+- `src/app/api/proxy/refund/route.ts` — Secretless HTTP firewall proxy with ownership preconditions, split terminal/transient idempotency, and redacted agent responses
+- `src/app/api/kill-switch/route.ts` — Admin-protected global and per-agent emergency kill switch
+- `src/components/` — Modular Execution Firewall UI (`PolicyConfigBar`, `RogueSimulator`, `AuditLogTable`, `TransactionsTable`, `DashboardClient`)

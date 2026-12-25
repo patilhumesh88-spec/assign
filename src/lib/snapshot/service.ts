@@ -1,6 +1,6 @@
 import type { ActionLog, MockTransaction, Prisma, StateSnapshot } from "@prisma/client";
 import { prisma } from "@/lib/db";
-import { TransactionSnapshotSchema } from "./schemas";
+import { TransactionSnapshotSchema, type TransactionSnapshot } from "./schemas";
 
 type ActionLogWithSnapshots = ActionLog & { snapshots: StateSnapshot[] };
 
@@ -13,8 +13,8 @@ const agentLocks =
   (globalForLock.__rewindGuardAgentLocks = new Map());
 
 /**
- * Serializes proxy evaluation and snapshot logging per agentId so concurrent
- * calls observe deterministic rate-limit counts in SQLite.
+ * Serializes proxy evaluation and rollback mutations per agentId so concurrent
+ * calls observe deterministic rate-limit and snapshot state in SQLite.
  */
 export async function serializeAgentEvaluation<T>(
   agentId: string,
@@ -49,6 +49,32 @@ export class RollbackError extends Error {
   }
 }
 
+function parseTransactionSnapshot(
+  jsonText: string,
+  snapshotId: string,
+  fieldLabel: string
+): TransactionSnapshot {
+  let rawJson: unknown;
+  try {
+    rawJson = JSON.parse(jsonText);
+  } catch {
+    throw new RollbackError(
+      500,
+      `Invalid JSON in StateSnapshot "${snapshotId}" (${fieldLabel}).`
+    );
+  }
+
+  const parsed = TransactionSnapshotSchema.safeParse(rawJson);
+  if (!parsed.success) {
+    throw new RollbackError(
+      500,
+      `Corrupted StateSnapshot "${snapshotId}" (${fieldLabel}) schema.`
+    );
+  }
+
+  return parsed.data;
+}
+
 /**
  * Persists an ALLOWED ActionLog and its pre-mutation StateSnapshot before
  * mutating the target MockTransaction record.
@@ -76,6 +102,7 @@ export async function persistPreMutationSnapshot(params: {
         payloadJson: params.payloadJson,
         decision: "ALLOWED",
         reason: params.reason,
+        reversibility: "REVERSIBLE",
         rolledBack: false,
       },
     });
@@ -116,10 +143,34 @@ async function restoreActionLogInTx(
   tx: Prisma.TransactionClient,
   actionLog: ActionLogWithSnapshots
 ) {
+  if (actionLog.reversibility !== "REVERSIBLE") {
+    throw new RollbackError(
+      400,
+      "Action is NON_REVERSIBLE; payment refunds cannot be rolled back."
+    );
+  }
+
   if (actionLog.snapshots.length === 0) {
     throw new RollbackError(
       409,
       `ActionLog "${actionLog.id}" has no StateSnapshot to restore.`
+    );
+  }
+
+  const claimed = await tx.actionLog.updateMany({
+    where: {
+      id: actionLog.id,
+      decision: "ALLOWED",
+      reversibility: "REVERSIBLE",
+      rolledBack: false,
+    },
+    data: { rolledBack: true },
+  });
+
+  if (claimed.count === 0) {
+    throw new RollbackError(
+      409,
+      `ActionLog "${actionLog.id}" has already been rolled back.`
     );
   }
 
@@ -133,91 +184,160 @@ async function restoreActionLogInTx(
       );
     }
 
-    let rawJson: unknown;
-    try {
-      rawJson = JSON.parse(snapshot.beforeStateJson);
-    } catch {
+    if (!snapshot.afterStateJson) {
       throw new RollbackError(
-        500,
-        `Invalid JSON in StateSnapshot "${snapshot.id}".`
+        409,
+        `StateSnapshot "${snapshot.id}" has no afterStateJson (mutation did not complete).`
       );
     }
 
-    const parsed = TransactionSnapshotSchema.safeParse(rawJson);
-    if (!parsed.success) {
+    const beforeState = parseTransactionSnapshot(
+      snapshot.beforeStateJson,
+      snapshot.id,
+      "beforeStateJson"
+    );
+    const afterState = parseTransactionSnapshot(
+      snapshot.afterStateJson,
+      snapshot.id,
+      "afterStateJson"
+    );
+
+    const current = await tx.mockTransaction.findUnique({
+      where: { id: snapshot.targetRecordId },
+    });
+
+    if (!current) {
       throw new RollbackError(
-        500,
-        `Corrupted StateSnapshot "${snapshot.id}" schema.`
+        404,
+        `Target MockTransaction "${snapshot.targetRecordId}" not found.`
+      );
+    }
+
+    if (
+      current.status !== afterState.status ||
+      current.amountCents !== afterState.amountCents
+    ) {
+      throw new RollbackError(
+        409,
+        "State has drifted since this action; roll back newer actions first."
       );
     }
 
     const restored = await tx.mockTransaction.update({
       where: { id: snapshot.targetRecordId },
       data: {
-        customerEmail: parsed.data.customerEmail,
-        amountCents: parsed.data.amountCents,
-        status: parsed.data.status,
+        customerEmail: beforeState.customerEmail,
+        amountCents: beforeState.amountCents,
+        status: beforeState.status,
+        ...(beforeState.currency ? { currency: beforeState.currency } : {}),
+        ...(typeof beforeState.refundedCents === "number"
+          ? { refundedCents: beforeState.refundedCents }
+          : {}),
       },
     });
     restoredTransactions.push(restored);
   }
 
-  const updatedLog = await tx.actionLog.update({
-    where: { id: actionLog.id },
-    data: { rolledBack: true },
-    include: { snapshots: true },
-  });
-
-  return { updatedLog, restoredTransactions };
+  return {
+    updatedLog: { ...actionLog, rolledBack: true },
+    restoredTransactions,
+  };
 }
 
 export async function rollbackActionById(actionLogId: string) {
-  const actionLog = await prisma.actionLog.findUnique({
+  const lookup = await prisma.actionLog.findUnique({
     where: { id: actionLogId },
-    include: { snapshots: true },
+    select: { id: true, agentId: true },
   });
 
-  if (!actionLog) {
+  if (!lookup) {
     throw new RollbackError(404, `ActionLog "${actionLogId}" not found.`);
   }
 
-  if (actionLog.decision !== "ALLOWED") {
-    throw new RollbackError(
-      400,
-      `Cannot roll back action with decision "${actionLog.decision}".`
-    );
-  }
+  return serializeAgentEvaluation(lookup.agentId, () =>
+    prisma.$transaction(async (tx) => {
+      const actionLog = await tx.actionLog.findUnique({
+        where: { id: actionLogId },
+        include: { snapshots: true },
+      });
 
-  if (actionLog.rolledBack) {
-    throw new RollbackError(
-      409,
-      `ActionLog "${actionLogId}" has already been rolled back.`
-    );
-  }
+      if (!actionLog) {
+        throw new RollbackError(404, `ActionLog "${actionLogId}" not found.`);
+      }
 
-  return prisma.$transaction((tx) => restoreActionLogInTx(tx, actionLog));
+      if (actionLog.reversibility !== "REVERSIBLE") {
+        throw new RollbackError(
+          400,
+          "Action is NON_REVERSIBLE; payment refunds cannot be rolled back."
+        );
+      }
+
+      if (actionLog.decision !== "ALLOWED") {
+        throw new RollbackError(
+          400,
+          `Cannot roll back action with decision "${actionLog.decision}".`
+        );
+      }
+
+      if (actionLog.rolledBack) {
+        throw new RollbackError(
+          409,
+          `ActionLog "${actionLogId}" has already been rolled back.`
+        );
+      }
+
+      return restoreActionLogInTx(tx, actionLog);
+    })
+  );
 }
 
 export async function rollbackAllForAgent(agentId: string) {
-  return prisma.$transaction(async (tx) => {
-    const logs = await tx.actionLog.findMany({
+  return serializeAgentEvaluation(agentId, async () => {
+    const logs = await prisma.actionLog.findMany({
       where: {
         agentId,
         decision: "ALLOWED",
         rolledBack: false,
       },
-      orderBy: { createdAt: "desc" },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       include: { snapshots: true },
     });
 
+    const reversibleLogs = logs.filter(
+      (log) => log.reversibility === "REVERSIBLE"
+    );
+    const nonReversibleLogs = logs.filter(
+      (log) => log.reversibility !== "REVERSIBLE"
+    );
+
+    if (reversibleLogs.length === 0 && nonReversibleLogs.length > 0) {
+      throw new RollbackError(
+        400,
+        "Action is NON_REVERSIBLE; payment refunds cannot be rolled back."
+      );
+    }
+
     const actionLogIds: string[] = [];
     const restoredMap = new Map<string, MockTransaction>();
+    const failed: Array<{ actionLogId: string; error: string }> = [];
 
-    for (const log of logs) {
-      const { restoredTransactions } = await restoreActionLogInTx(tx, log);
-      actionLogIds.push(log.id);
-      for (const txn of restoredTransactions) {
-        restoredMap.set(txn.id, txn);
+    for (const log of reversibleLogs) {
+      try {
+        const { restoredTransactions } = await prisma.$transaction((tx) =>
+          restoreActionLogInTx(tx, log)
+        );
+        actionLogIds.push(log.id);
+        for (const txn of restoredTransactions) {
+          restoredMap.set(txn.id, txn);
+        }
+      } catch (error) {
+        failed.push({
+          actionLogId: log.id,
+          error:
+            error instanceof Error
+              ? error.message
+              : "Unexpected error rolling back action.",
+        });
       }
     }
 
@@ -226,6 +346,7 @@ export async function rollbackAllForAgent(agentId: string) {
       rolledBackCount: actionLogIds.length,
       actionLogIds,
       restoredTransactions: Array.from(restoredMap.values()),
+      failed,
     };
   });
 }

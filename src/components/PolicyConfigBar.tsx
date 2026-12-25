@@ -1,0 +1,231 @@
+"use client";
+
+import { useState } from "react";
+import type { PolicyRuleDTO } from "./types";
+
+interface PolicyConfigBarProps {
+  rule: PolicyRuleDTO | null;
+  onSavePolicy: (input: {
+    maxRefundCents: number;
+    maxActionsPerMinute: number;
+    maxRollingSpendCents: number;
+    rollingWindowMinutes: number;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  onToggleKillSwitch: (enabled: boolean) => Promise<{
+    ok: boolean;
+    error?: string;
+  }>;
+}
+
+export function PolicyConfigBar({
+  rule,
+  onSavePolicy,
+  onToggleKillSwitch,
+}: PolicyConfigBarProps) {
+  const [capDollars, setCapDollars] = useState<string>(
+    rule ? (rule.maxRefundCents / 100).toFixed(2) : "150.00"
+  );
+  const [rateLimit, setRateLimit] = useState<string>(
+    rule ? String(rule.maxActionsPerMinute) : "5"
+  );
+  const [rollingDollars, setRollingDollars] = useState<string>(
+    rule ? (rule.maxRollingSpendCents / 100).toFixed(2) : "300.00"
+  );
+  const [rollingMinutes, setRollingMinutes] = useState<string>(
+    rule ? String(rule.rollingWindowMinutes) : "60"
+  );
+  const [savingRule, setSavingRule] = useState(false);
+  const [togglingKill, setTogglingKill] = useState(false);
+  const [feedback, setFeedback] = useState<string | null>(null);
+
+  const isKilled = rule?.globalKillSwitch ?? false;
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setFeedback(null);
+
+    const parsedCap = Number(capDollars);
+    const parsedRate = Number(rateLimit);
+    const parsedRolling = Number(rollingDollars);
+    const parsedWindow = Number(rollingMinutes);
+
+    if (!Number.isFinite(parsedCap) || parsedCap < 0) {
+      setFeedback("Invalid per-call cap.");
+      return;
+    }
+    if (!Number.isInteger(parsedRate) || parsedRate < 1) {
+      setFeedback("Rate limit must be an integer >= 1.");
+      return;
+    }
+    if (!Number.isFinite(parsedRolling) || parsedRolling < 0) {
+      setFeedback("Invalid rolling spend budget.");
+      return;
+    }
+    if (!Number.isInteger(parsedWindow) || parsedWindow < 1) {
+      setFeedback("Rolling window must be >= 1 min.");
+      return;
+    }
+
+    setSavingRule(true);
+    try {
+      const res = await onSavePolicy({
+        maxRefundCents: Math.round(parsedCap * 100),
+        maxActionsPerMinute: parsedRate,
+        maxRollingSpendCents: Math.round(parsedRolling * 100),
+        rollingWindowMinutes: parsedWindow,
+      });
+      setFeedback(res.ok ? "Saved" : (res.error ?? "Failed to update policy."));
+    } finally {
+      setSavingRule(false);
+    }
+  }
+
+  async function handleKillToggle() {
+    setTogglingKill(true);
+    setFeedback(null);
+    try {
+      const res = await onToggleKillSwitch(!isKilled);
+      if (!res.ok) {
+        setFeedback(res.error ?? "Failed to toggle kill switch.");
+      }
+    } finally {
+      setTogglingKill(false);
+    }
+  }
+
+  return (
+    <header className="border-b border-slate-200 bg-white">
+      <div className="mx-auto flex max-w-7xl flex-col gap-4 px-4 py-4 sm:px-6 xl:flex-row xl:items-center xl:justify-between">
+        <div className="flex items-center gap-3">
+          <div className="flex h-9 w-9 items-center justify-center rounded-md border border-slate-900 bg-slate-950 text-sm font-bold text-white">
+            RG
+          </div>
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-base font-semibold tracking-tight text-slate-950">
+                RewindGuard
+              </h1>
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+                  isKilled
+                    ? "border-rose-300 bg-rose-50 text-rose-800"
+                    : "border-emerald-300 bg-emerald-50 text-emerald-800"
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    isKilled ? "bg-rose-600" : "bg-emerald-600"
+                  }`}
+                />
+                {isKilled
+                  ? "KILL SWITCH ACTIVE"
+                  : rule?.active
+                    ? "FIREWALL ACTIVE"
+                    : "INACTIVE"}
+              </span>
+            </div>
+            <p className="text-xs text-slate-500">
+              Secretless AI-agent execution firewall · cumulative budgets &
+              ownership gates
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-end gap-3">
+          <form onSubmit={handleSubmit} className="flex flex-wrap items-end gap-2.5">
+            <label className="flex flex-col gap-1">
+              <span className="text-[11px] font-medium uppercase tracking-wider text-slate-500">
+                Cap ($)
+              </span>
+              <input
+                type="number"
+                min={0}
+                step="0.01"
+                aria-label="Max Refund Cap ($)"
+                value={capDollars}
+                onChange={(e) => setCapDollars(e.target.value)}
+                className="w-24 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-sm text-slate-950 focus:border-slate-900 focus:outline-none"
+              />
+            </label>
+
+            <label className="flex flex-col gap-1">
+              <span className="text-[11px] font-medium uppercase tracking-wider text-slate-500">
+                Calls / 60s
+              </span>
+              <input
+                type="number"
+                min={1}
+                step="1"
+                aria-label="Rate Limit (calls / 60s)"
+                value={rateLimit}
+                onChange={(e) => setRateLimit(e.target.value)}
+                className="w-20 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-sm text-slate-950 focus:border-slate-900 focus:outline-none"
+              />
+            </label>
+
+            <label className="flex flex-col gap-1">
+              <span className="text-[11px] font-medium uppercase tracking-wider text-slate-500">
+                Rolling ($)
+              </span>
+              <input
+                type="number"
+                min={0}
+                step="0.01"
+                aria-label="Rolling Spend Budget ($)"
+                value={rollingDollars}
+                onChange={(e) => setRollingDollars(e.target.value)}
+                className="w-24 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-sm text-slate-950 focus:border-slate-900 focus:outline-none"
+              />
+            </label>
+
+            <label className="flex flex-col gap-1">
+              <span className="text-[11px] font-medium uppercase tracking-wider text-slate-500">
+                Window (m)
+              </span>
+              <input
+                type="number"
+                min={1}
+                step="1"
+                aria-label="Rolling Window (minutes)"
+                value={rollingMinutes}
+                onChange={(e) => setRollingMinutes(e.target.value)}
+                className="w-20 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-sm text-slate-950 focus:border-slate-900 focus:outline-none"
+              />
+            </label>
+
+            <button
+              type="submit"
+              disabled={savingRule}
+              className="rounded-md bg-slate-950 px-3.5 py-1.5 text-sm font-medium text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {savingRule ? "Saving..." : "Save Rules"}
+            </button>
+          </form>
+
+          <button
+            type="button"
+            onClick={handleKillToggle}
+            disabled={togglingKill}
+            className={`rounded-md border px-3.5 py-1.5 text-sm font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 ${
+              isKilled
+                ? "border-emerald-700 bg-emerald-700 text-white hover:bg-emerald-800"
+                : "border-rose-700 bg-rose-50 text-rose-800 hover:bg-rose-700 hover:text-white"
+            }`}
+          >
+            {togglingKill
+              ? "Updating..."
+              : isKilled
+                ? "Disable Kill Switch"
+                : "Global Kill Switch"}
+          </button>
+
+          {feedback && (
+            <span className="text-xs font-medium text-slate-600">
+              {feedback}
+            </span>
+          )}
+        </div>
+      </div>
+    </header>
+  );
+}

@@ -13,9 +13,9 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "RewindGuard — Deterministic AI-Agent Proxy & Rollback",
+  title: "RewindGuard — Secretless AI-Agent Execution Firewall",
   description:
-    "Local deterministic guardrail proxy with pre-mutation snapshots and one-click rollbacks.",
+    "Deterministic AI-agent execution firewall with secretless HTTP proxying, rolling spend budgets, ownership preconditions, and append-only audit lineage.",
 };
 
 export default function RootLayout({

@@ -8,32 +8,79 @@ datasource db {
 }
 
 model MockTransaction {
-  id            String   @id @default(cuid())
+  id            String       @id @default(cuid())
   customerEmail String
   amountCents   Int
-  status        String   @default("PAID")
-  updatedAt     DateTime @updatedAt
+  currency      String       @default("USD")
+  refundedCents Int          @default(0)
+  status        String       @default("PAID")
+  updatedAt     DateTime     @updatedAt
+  refunds       MockRefund[]
+}
+
+model MockRefund {
+  id             String          @id @default(cuid())
+  transactionId  String
+  transaction    MockTransaction @relation(fields: [transactionId], references: [id], onDelete: Cascade)
+  amountCents    Int
+  idempotencyKey String          @unique
+  createdAt      DateTime        @default(now())
+
+  @@index([transactionId, createdAt])
 }
 
 model PolicyRule {
-  id                  String  @id @default(cuid())
-  name                String  @unique
-  maxRefundCents      Int     @default(15000)
-  maxActionsPerMinute Int     @default(5)
-  active              Boolean @default(true)
+  id                   String   @id @default(cuid())
+  name                 String   @unique
+  maxRefundCents       Int      @default(15000)
+  maxActionsPerMinute  Int      @default(5)
+  maxRollingSpendCents Int      @default(30000)
+  rollingWindowMinutes Int      @default(60)
+  globalKillSwitch     Boolean  @default(false)
+  active               Boolean  @default(true)
+  updatedAt            DateTime @default(now()) @updatedAt
+}
+
+model AgentKey {
+  id        String   @id @default(cuid())
+  agentId   String   @unique
+  name      String
+  keyHash   String   @unique
+  active    Boolean  @default(true)
+  killed    Boolean  @default(false)
+  createdAt DateTime @default(now())
+}
+
+model ControlPlaneAudit {
+  id          String   @id @default(cuid())
+  actor       String
+  eventType   String
+  detailsJson String
+  createdAt   DateTime @default(now())
+
+  @@index([createdAt])
 }
 
 model ActionLog {
-  id          String          @id @default(cuid())
-  agentId     String
-  endpoint    String
-  payloadJson String
-  decision    String
-  reason      String
-  rolledBack  Boolean         @default(false)
-  createdAt   DateTime        @default(now())
-  snapshots   StateSnapshot[]
+  id                   String          @id @default(cuid())
+  agentId              String
+  endpoint             String
+  payloadJson          String
+  amountCents          Int?
+  decision             String
+  reason               String
+  reversibility        String          @default("NON_REVERSIBLE")
+  idempotencyKey       String?
+  clientIdempotencyKey String?
+  httpStatus           Int             @default(200)
+  upstreamStatus       Int?
+  upstreamRefundId     String?
+  responseJson         String?
+  rolledBack           Boolean         @default(false)
+  createdAt            DateTime        @default(now())
+  snapshots            StateSnapshot[]
 
+  @@unique([agentId, idempotencyKey])
   @@index([agentId, createdAt])
 }
 
@@ -47,4 +94,5 @@ model StateSnapshot {
   afterStateJson  String?
 
   @@index([actionLogId])
+  @@index([targetTable, targetRecordId])
 }
