@@ -38,8 +38,36 @@ const SAMPLE_TRANSACTIONS = [
   { id: "txn_rg_10", customerEmail: "omar.farooq@zenith.net", amountCents: 60000 },
 ] as const;
 
+const SAMPLE_FEATURE_FLAGS = [
+  {
+    key: "checkout_ai_discounts",
+    enabled: false,
+    rolloutPercent: 0,
+    description: "AI-applied dynamic discounts during Stripe checkout",
+  },
+  {
+    key: "instant_payouts",
+    enabled: true,
+    rolloutPercent: 25,
+    description: "Instant bank payouts for verified merchants",
+  },
+  {
+    key: "beta_pricing_tier",
+    enabled: false,
+    rolloutPercent: 10,
+    description: "Self-serve enterprise usage pricing tier",
+  },
+  {
+    key: "legacy_billing_fallback",
+    enabled: true,
+    rolloutPercent: 100,
+    description: "Fallback billing pipeline during invoice retries",
+  },
+] as const;
+
 async function main() {
   await prisma.controlPlaneAudit.deleteMany();
+  await prisma.approvalRequest.deleteMany();
   await prisma.stateSnapshot.deleteMany();
   await prisma.actionLog.deleteMany();
   await prisma.mockRefund.deleteMany();
@@ -48,18 +76,22 @@ async function main() {
     where: { name: "default-refund-guard" },
     update: {
       maxRefundCents: 15000,
+      hardBlockRefundCents: 30000,
       maxActionsPerMinute: 5,
       maxRollingSpendCents: 30000,
       rollingWindowMinutes: 60,
+      enforcementMode: "ENFORCE",
       globalKillSwitch: false,
       active: true,
     },
     create: {
       name: "default-refund-guard",
       maxRefundCents: 15000,
+      hardBlockRefundCents: 30000,
       maxActionsPerMinute: 5,
       maxRollingSpendCents: 30000,
       rollingWindowMinutes: 60,
+      enforcementMode: "ENFORCE",
       globalKillSwitch: false,
       active: true,
     },
@@ -105,8 +137,25 @@ async function main() {
     });
   }
 
+  for (const flag of SAMPLE_FEATURE_FLAGS) {
+    await prisma.mockFeatureFlag.upsert({
+      where: { key: flag.key },
+      update: {
+        enabled: flag.enabled,
+        rolloutPercent: flag.rolloutPercent,
+        description: flag.description,
+      },
+      create: {
+        key: flag.key,
+        enabled: flag.enabled,
+        rolloutPercent: flag.rolloutPercent,
+        description: flag.description,
+      },
+    });
+  }
+
   console.log(
-    `Seeded 1 PolicyRule, ${DEV_AGENT_KEYS.length} AgentKey(s), and ${SAMPLE_TRANSACTIONS.length} MockTransaction rows.`
+    `Seeded 1 PolicyRule, ${DEV_AGENT_KEYS.length} AgentKey(s), ${SAMPLE_TRANSACTIONS.length} MockTransaction rows, and ${SAMPLE_FEATURE_FLAGS.length} MockFeatureFlag rows.`
   );
 }
 

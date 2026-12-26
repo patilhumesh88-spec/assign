@@ -2,12 +2,39 @@ export interface PolicyRuleDTO {
   id: string;
   name: string;
   maxRefundCents: number;
+  hardBlockRefundCents?: number;
   maxActionsPerMinute: number;
   maxRollingSpendCents: number;
   rollingWindowMinutes: number;
+  enforcementMode?: string;
   globalKillSwitch: boolean;
   active: boolean;
   updatedAt?: string;
+}
+
+export interface ApprovalRequestDTO {
+  id: string;
+  actionLogId: string;
+  agentId: string;
+  transactionId: string;
+  amountCents: number;
+  customerEmail: string;
+  currency: string;
+  status: string;
+  reviewer: string | null;
+  reviewNote: string | null;
+  executionActionLogId: string | null;
+  expiresAt: string;
+  createdAt: string;
+  decidedAt: string | null;
+}
+
+export interface MockFeatureFlagDTO {
+  key: string;
+  enabled: boolean;
+  rolloutPercent: number;
+  description: string;
+  updatedAt: string;
 }
 
 export interface MockRefundDTO {
@@ -46,6 +73,8 @@ export interface ActionLogDTO {
   amountCents: number | null;
   decision: string;
   reason: string;
+  enforcementMode?: string;
+  shadowWouldBlockDecision?: string | null;
   reversibility: string;
   idempotencyKey: string | null;
   clientIdempotencyKey: string | null;
@@ -63,6 +92,39 @@ export interface ControlPlaneAuditDTO {
   eventType: string;
   detailsJson: string;
   createdAt: string;
+}
+
+export interface PolicyReplayChangedSampleDTO {
+  logId: string;
+  createdAt: string;
+  agentId: string;
+  amountCents: number;
+  actualDecision: string;
+  simulatedDecision: string;
+  simulatedReason: string;
+  changeType: "NEWLY_BLOCKED" | "NEWLY_ALLOWED";
+}
+
+export interface PolicyReplayReportDTO {
+  lookbackHours: number;
+  agentId: string | null;
+  truncated?: boolean;
+  samplesTruncated?: boolean;
+  totalLogsScanned: number;
+  policyEvaluatedCount: number;
+  skippedNonPolicyCount: number;
+  newlyBlockedCount: number;
+  newlyAllowedCount: number;
+  unchangedCount: number;
+  wouldBlockSpendSavedCents: number;
+  candidateDecisionCounts: {
+    ALLOWED: number;
+    PENDING_APPROVAL?: number;
+    BLOCKED_POLICY: number;
+    BLOCKED_BUDGET: number;
+    BLOCKED_LOOP: number;
+  };
+  changedSamples: PolicyReplayChangedSampleDTO[];
 }
 
 export interface SimBanner {

@@ -21,6 +21,9 @@ interface AuditLogTableProps {
 
 const DECISION_BADGE_STYLES: Record<string, string> = {
   ALLOWED: "bg-emerald-50 text-emerald-800 border-emerald-300",
+  APPROVED_EXECUTED: "bg-teal-50 text-teal-900 border-teal-300",
+  PENDING_APPROVAL: "bg-amber-50 text-amber-900 border-amber-300",
+  SHADOW_WOULD_BLOCK: "bg-amber-100 text-amber-950 border-amber-400",
   BLOCKED_KILL_SWITCH: "bg-rose-100 text-rose-950 border-rose-400",
   BLOCKED_POLICY: "bg-rose-50 text-rose-800 border-rose-300",
   BLOCKED_LOOP: "bg-orange-50 text-orange-800 border-orange-300",
@@ -32,24 +35,35 @@ const DECISION_BADGE_STYLES: Record<string, string> = {
 };
 
 function parsePayloadSummary(payloadJson: string): {
-  transactionId: string;
-  amountCents: number | null;
+  label: string;
+  target: string;
 } {
   try {
     const parsed = JSON.parse(payloadJson) as {
       transactionId?: unknown;
       amountCents?: unknown;
+      key?: unknown;
+      enabled?: unknown;
+      rolloutPercent?: unknown;
     };
+    if (typeof parsed.key === "string") {
+      return {
+        label: `enabled=${String(Boolean(parsed.enabled))} (${typeof parsed.rolloutPercent === "number" ? parsed.rolloutPercent : 0}%)`,
+        target: parsed.key,
+      };
+    }
     return {
-      transactionId:
+      label:
+        typeof parsed.amountCents === "number"
+          ? formatUsd(parsed.amountCents)
+          : "—",
+      target:
         typeof parsed.transactionId === "string"
           ? parsed.transactionId
           : "unknown",
-      amountCents:
-        typeof parsed.amountCents === "number" ? parsed.amountCents : null,
     };
   } catch {
-    return { transactionId: "unknown", amountCents: null };
+    return { label: "—", target: "unknown" };
   }
 }
 
@@ -219,11 +233,9 @@ export function AuditLogTable({
                         </td>
                         <td className="whitespace-nowrap px-4 py-2.5 font-mono tabular-nums text-slate-700">
                           <div>
-                            {summary.amountCents !== null
-                              ? formatUsd(summary.amountCents)
-                              : "—"}{" "}
+                            {summary.label}{" "}
                             <span className="text-slate-400">
-                              / {summary.transactionId}
+                              / {summary.target}
                             </span>
                           </div>
                           {log.upstreamRefundId && (
@@ -239,6 +251,11 @@ export function AuditLogTable({
                             >
                               {log.decision}
                             </span>
+                            {log.shadowWouldBlockDecision && (
+                              <span className="inline-flex rounded border border-indigo-300 bg-indigo-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-800">
+                                WOULD: {log.shadowWouldBlockDecision}
+                              </span>
+                            )}
                             <span className="font-mono text-[10px] text-slate-400">
                               HTTP {log.httpStatus}
                             </span>

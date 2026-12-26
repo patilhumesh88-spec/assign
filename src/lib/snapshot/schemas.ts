@@ -46,3 +46,24 @@ export const RollbackBatchRequestSchema = z.object({
   agentId: z.string().trim().min(1, "agentId is required"),
 });
 export type RollbackBatchRequest = z.infer<typeof RollbackBatchRequestSchema>;
+
+export const FeatureFlagUpdateRequestSchema = z.object({
+  enabled: z.boolean(),
+  rolloutPercent: z
+    .number()
+    .int()
+    .min(0, "rolloutPercent must be between 0 and 100")
+    .max(100, "rolloutPercent must be between 0 and 100"),
+});
+export type FeatureFlagUpdateRequest = z.infer<
+  typeof FeatureFlagUpdateRequestSchema
+>;
+
+export const FeatureFlagSnapshotSchema = z.object({
+  key: z.string().min(1),
+  enabled: z.boolean(),
+  rolloutPercent: z.number().int().min(0).max(100),
+  description: z.string().optional(),
+  updatedAt: z.string().optional(),
+});
+export type FeatureFlagSnapshot = z.infer<typeof FeatureFlagSnapshotSchema>;

@@ -25,8 +25,9 @@ Open [http://localhost:3000](http://localhost:3000) to operate the Execution Fir
 ### Local Sandbox Credentials (`.env.example` / `.env.local`)
 
 - `UPSTREAM_STRIPE_SECRET`: Server-only Bearer secret guarding `/api/mock-stripe/*`
-- `ADMIN_API_SECRET`: Bearer / `x-admin-secret` token guarding `PATCH /api/policy`, `POST /api/kill-switch`, and `/api/rollback/*`
-- `UPSTREAM_STRIPE_BASE_URL`: Explicit upstream target base URL (required in production; defaults to `http://127.0.0.1:3000` in dev/test)
+- `UPSTREAM_FLAGS_SECRET`: Server-only Bearer secret guarding `/api/mock-flags/*`
+- `ADMIN_API_SECRET`: Bearer / `x-admin-secret` token guarding `PATCH /api/policy`, `POST /api/kill-switch`, `POST /api/approvals/[id]/decision`, and `/api/rollback/*`
+- `UPSTREAM_STRIPE_BASE_URL` / `UPSTREAM_FLAGS_BASE_URL`: Explicit upstream target base URLs (required in production; default to `http://127.0.0.1:3000` in dev/test)
 - Seeded dev `AgentKey` tokens:
   - `support-agent-01` → `rg_agent_support_01`
   - `rogue-agent-01` → `rg_agent_rogue_01`
@@ -45,9 +46,12 @@ npm run build
 
 - `AGENTS.md` — Hard architectural invariants and directory boundaries
 - `src/lib/auth/` — SHA-256 `AgentKey` authentication & timing-safe admin auth
-- `src/lib/policy/` — Pure deterministic policy evaluator (kill switches, loop breaker, cap, rolling spend, threshold redaction) and audited control-plane mutations
-- `src/lib/mock-stripe/` — Isolated payment target ledger tracking `refundedCents` and append-only `MockRefund` records
-- `src/lib/snapshot/` — Snapshot & drift-checked rollback engine strictly quarantined to `REVERSIBLE` connectors
-- `src/app/api/proxy/refund/route.ts` — Secretless HTTP firewall proxy with ownership preconditions, split terminal/transient idempotency, and redacted agent responses
+- `src/lib/policy/` — Pure deterministic policy evaluator (`ALLOWED`, `PENDING_APPROVAL`, kill switches, loop/burst breaker, rolling spend, threshold redaction), bounded historical policy replay engine (`replay.ts`), and single-flight approval resolution (`approval-service.ts`)
+- `src/lib/connectors/` — Typed `ConnectorAdapter` HTTP integrations (`featureFlagAdapter`) and upstream HTTP payment helpers
+- `src/lib/mock-stripe/` & `src/lib/mock-flags/` — Isolated payment refund (`MockRefund`) and feature flag (`MockFeatureFlag`) target ledgers
+- `src/lib/snapshot/` — Snapshot & drift-checked HTTP/DB rollback engine strictly quarantined to `REVERSIBLE` connectors
+- `src/app/api/proxy/refund/route.ts` — Secretless HTTP payment proxy (`ENFORCE` / `SHADOW`, `202 PENDING_APPROVAL` with `X-RewindGuard-Do-Not-Retry: true`, ownership preconditions, hidden shadow telemetry)
+- `src/app/api/proxy/flags/[key]/route.ts` — Reversible HTTP feature-flag proxy capturing pre/post snapshots for inverse compensation
+- `src/app/api/approvals/` & `src/app/api/policy/replay/route.ts` — Operator approval queue API and historical policy replay simulator
 - `src/app/api/kill-switch/route.ts` — Admin-protected global and per-agent emergency kill switch
-- `src/components/` — Modular Execution Firewall UI (`PolicyConfigBar`, `RogueSimulator`, `AuditLogTable`, `TransactionsTable`, `DashboardClient`)
+- `src/components/` — Modular Execution Firewall UI (`AdminLoginGate`, `PolicyConfigBar`, `PolicyReplayPanel`, `ApprovalQueuePanel`, `RogueSimulator`, `AuditLogTable`, `TransactionsTable`, `FeatureFlagsTable`, `DashboardClient`)

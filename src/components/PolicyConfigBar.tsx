@@ -6,12 +6,22 @@ import type { PolicyRuleDTO } from "./types";
 
 interface PolicyConfigBarProps {
   rule: PolicyRuleDTO | null;
+  replayingPolicy: boolean;
   onSavePolicy: (input: {
     maxRefundCents: number;
+    hardBlockRefundCents: number;
     maxActionsPerMinute: number;
     maxRollingSpendCents: number;
     rollingWindowMinutes: number;
+    enforcementMode: "ENFORCE" | "SHADOW";
   }) => Promise<{ ok: boolean; error?: string }>;
+  onReplayPolicy: (input: {
+    maxRefundCents: number;
+    hardBlockRefundCents: number;
+    maxActionsPerMinute: number;
+    maxRollingSpendCents: number;
+    rollingWindowMinutes: number;
+  }) => Promise<void>;
   onToggleKillSwitch: (enabled: boolean) => Promise<{
     ok: boolean;
     error?: string;
@@ -20,17 +30,26 @@ interface PolicyConfigBarProps {
 
 interface PolicyRulesFormProps {
   rule: PolicyRuleDTO | null;
+  replayingPolicy: boolean;
   onSavePolicy: PolicyConfigBarProps["onSavePolicy"];
+  onReplayPolicy: PolicyConfigBarProps["onReplayPolicy"];
   onFeedback: (message: string | null) => void;
 }
 
 function PolicyRulesForm({
   rule,
+  replayingPolicy,
   onSavePolicy,
+  onReplayPolicy,
   onFeedback,
 }: PolicyRulesFormProps) {
   const [capDollars, setCapDollars] = useState<string>(
     rule ? (rule.maxRefundCents / 100).toFixed(2) : "150.00"
+  );
+  const [hardBlockDollars, setHardBlockDollars] = useState<string>(
+    rule
+      ? ((rule.hardBlockRefundCents ?? rule.maxRefundCents) / 100).toFixed(2)
+      : "300.00"
   );
   const [rateLimit, setRateLimit] = useState<string>(
     rule ? String(rule.maxActionsPerMinute) : "5"
@@ -41,41 +60,60 @@ function PolicyRulesForm({
   const [rollingMinutes, setRollingMinutes] = useState<string>(
     rule ? String(rule.rollingWindowMinutes) : "60"
   );
+  const [enforcementMode, setEnforcementMode] = useState<"ENFORCE" | "SHADOW">(
+    rule?.enforcementMode === "SHADOW" ? "SHADOW" : "ENFORCE"
+  );
   const [savingRule, setSavingRule] = useState(false);
 
-  async function handleSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    onFeedback(null);
-
+  function parseCandidateInputs() {
     const parsedCap = Number(capDollars);
+    const parsedHardBlock = Number(hardBlockDollars);
     const parsedRate = Number(rateLimit);
     const parsedRolling = Number(rollingDollars);
     const parsedWindow = Number(rollingMinutes);
 
     if (!Number.isFinite(parsedCap) || parsedCap < 0) {
-      onFeedback("Invalid per-call cap.");
-      return;
+      onFeedback("Invalid auto-approve cap.");
+      return null;
+    }
+    if (!Number.isFinite(parsedHardBlock) || parsedHardBlock < parsedCap) {
+      onFeedback("Hard block cap must be >= auto-approve cap.");
+      return null;
     }
     if (!Number.isInteger(parsedRate) || parsedRate < 1) {
       onFeedback("Rate limit must be an integer >= 1.");
-      return;
+      return null;
     }
     if (!Number.isFinite(parsedRolling) || parsedRolling < 0) {
       onFeedback("Invalid rolling spend budget.");
-      return;
+      return null;
     }
     if (!Number.isInteger(parsedWindow) || parsedWindow < 1) {
       onFeedback("Rolling window must be >= 1 min.");
-      return;
+      return null;
     }
+
+    return {
+      maxRefundCents: Math.round(parsedCap * 100),
+      hardBlockRefundCents: Math.round(parsedHardBlock * 100),
+      maxActionsPerMinute: parsedRate,
+      maxRollingSpendCents: Math.round(parsedRolling * 100),
+      rollingWindowMinutes: parsedWindow,
+    };
+  }
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    onFeedback(null);
+
+    const candidate = parseCandidateInputs();
+    if (!candidate) return;
 
     setSavingRule(true);
     try {
       const res = await onSavePolicy({
-        maxRefundCents: Math.round(parsedCap * 100),
-        maxActionsPerMinute: parsedRate,
-        maxRollingSpendCents: Math.round(parsedRolling * 100),
-        rollingWindowMinutes: parsedWindow,
+        ...candidate,
+        enforcementMode,
       });
       onFeedback(
         res.ok ? "Saved" : (res.error ?? "Failed to update policy.")
@@ -83,6 +121,13 @@ function PolicyRulesForm({
     } finally {
       setSavingRule(false);
     }
+  }
+
+  async function handleReplayClick() {
+    onFeedback(null);
+    const candidate = parseCandidateInputs();
+    if (!candidate) return;
+    await onReplayPolicy(candidate);
   }
 
   return (
@@ -98,6 +143,21 @@ function PolicyRulesForm({
           aria-label="Max Refund Cap ($)"
           value={capDollars}
           onChange={(e) => setCapDollars(e.target.value)}
+          className="w-24 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-sm text-slate-950 focus:border-slate-900 focus:outline-none"
+        />
+      </label>
+
+      <label className="flex flex-col gap-1">
+        <span className="text-[11px] font-medium uppercase tracking-wider text-slate-500">
+          Hard Block ($)
+        </span>
+        <input
+          type="number"
+          min={0}
+          step="0.01"
+          aria-label="Hard Block Cap ($)"
+          value={hardBlockDollars}
+          onChange={(e) => setHardBlockDollars(e.target.value)}
           className="w-24 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-sm text-slate-950 focus:border-slate-900 focus:outline-none"
         />
       </label>
@@ -147,9 +207,37 @@ function PolicyRulesForm({
         />
       </label>
 
+      <label className="flex flex-col gap-1">
+        <span className="text-[11px] font-medium uppercase tracking-wider text-slate-500">
+          Mode
+        </span>
+        <select
+          aria-label="Enforcement Mode"
+          value={enforcementMode}
+          onChange={(e) =>
+            setEnforcementMode(
+              e.target.value === "SHADOW" ? "SHADOW" : "ENFORCE"
+            )
+          }
+          className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-sm text-slate-950 focus:border-slate-900 focus:outline-none"
+        >
+          <option value="ENFORCE">Enforce</option>
+          <option value="SHADOW">Shadow</option>
+        </select>
+      </label>
+
+      <button
+        type="button"
+        onClick={() => void handleReplayClick()}
+        disabled={replayingPolicy || savingRule}
+        className="rounded-md border border-indigo-300 bg-indigo-50 px-3 py-1.5 text-sm font-medium text-indigo-900 transition hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        {replayingPolicy ? "Replaying..." : "Replay Candidate Rules"}
+      </button>
+
       <button
         type="submit"
-        disabled={savingRule}
+        disabled={savingRule || replayingPolicy}
         className="rounded-md bg-slate-950 px-3.5 py-1.5 text-sm font-medium text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
       >
         {savingRule ? "Saving..." : "Save Rules"}
@@ -160,7 +248,9 @@ function PolicyRulesForm({
 
 export function PolicyConfigBar({
   rule,
+  replayingPolicy,
   onSavePolicy,
+  onReplayPolicy,
   onToggleKillSwitch,
 }: PolicyConfigBarProps) {
   const router = useRouter();
@@ -169,8 +259,9 @@ export function PolicyConfigBar({
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const isKilled = rule?.globalKillSwitch ?? false;
+  const isShadow = rule?.enforcementMode === "SHADOW";
   const formSyncKey = rule
-    ? `${rule.id}:${rule.updatedAt ?? ""}:${rule.maxRefundCents}:${rule.maxActionsPerMinute}:${rule.maxRollingSpendCents}:${rule.rollingWindowMinutes}`
+    ? `${rule.id}:${rule.updatedAt ?? ""}:${rule.maxRefundCents}:${rule.hardBlockRefundCents ?? rule.maxRefundCents}:${rule.maxActionsPerMinute}:${rule.maxRollingSpendCents}:${rule.rollingWindowMinutes}:${rule.enforcementMode ?? "ENFORCE"}`
     : "empty";
 
   async function handleKillToggle() {
@@ -226,6 +317,11 @@ export function PolicyConfigBar({
                     ? "FIREWALL ACTIVE"
                     : "INACTIVE"}
               </span>
+              {isShadow && (
+                <span className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-950">
+                  SHADOW MODE (OBSERVE ONLY)
+                </span>
+              )}
             </div>
             <p className="text-xs text-slate-500">
               Secretless AI-agent execution firewall · cumulative budgets &
@@ -238,7 +334,9 @@ export function PolicyConfigBar({
           <PolicyRulesForm
             key={formSyncKey}
             rule={rule}
+            replayingPolicy={replayingPolicy}
             onSavePolicy={onSavePolicy}
+            onReplayPolicy={onReplayPolicy}
             onFeedback={setFeedback}
           />
 

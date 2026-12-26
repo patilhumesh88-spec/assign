@@ -67,7 +67,11 @@ function parseCookieHeader(
     if (eqIdx === -1) continue;
     const name = part.slice(0, eqIdx).trim();
     if (name === cookieName) {
-      return decodeURIComponent(part.slice(eqIdx + 1).trim());
+      try {
+        return decodeURIComponent(part.slice(eqIdx + 1).trim());
+      } catch {
+        return undefined;
+      }
     }
   }
   return undefined;

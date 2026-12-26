@@ -1,6 +1,13 @@
 import type { ActionLog, MockTransaction, Prisma, StateSnapshot } from "@prisma/client";
+import { featureFlagAdapter } from "@/lib/connectors/feature-flags";
+import { ConnectorUpstreamError } from "@/lib/connectors/types";
 import { prisma } from "@/lib/db";
-import { TransactionSnapshotSchema, type TransactionSnapshot } from "./schemas";
+import {
+  FeatureFlagSnapshotSchema,
+  TransactionSnapshotSchema,
+  type FeatureFlagSnapshot,
+  type TransactionSnapshot,
+} from "./schemas";
 
 type ActionLogWithSnapshots = ActionLog & { snapshots: StateSnapshot[] };
 
@@ -73,6 +80,62 @@ function parseTransactionSnapshot(
   }
 
   return parsed.data;
+}
+
+function parseFeatureFlagSnapshot(
+  jsonText: string,
+  snapshotId: string,
+  fieldLabel: string
+): FeatureFlagSnapshot {
+  let rawJson: unknown;
+  try {
+    rawJson = JSON.parse(jsonText);
+  } catch {
+    throw new RollbackError(
+      500,
+      `Invalid JSON in StateSnapshot "${snapshotId}" (${fieldLabel}).`
+    );
+  }
+
+  const parsed = FeatureFlagSnapshotSchema.safeParse(rawJson);
+  if (!parsed.success) {
+    throw new RollbackError(
+      500,
+      `Corrupted StateSnapshot "${snapshotId}" (${fieldLabel}) schema.`
+    );
+  }
+
+  return parsed.data;
+}
+
+function validateRollbackEligible(actionLog: ActionLogWithSnapshots) {
+  if (actionLog.reversibility !== "REVERSIBLE") {
+    throw new RollbackError(
+      400,
+      "Action is NON_REVERSIBLE; payment refunds cannot be rolled back."
+    );
+  }
+
+  if (actionLog.decision !== "ALLOWED") {
+    throw new RollbackError(
+      400,
+      `Cannot roll back action with decision "${actionLog.decision}".`
+    );
+  }
+
+  if (actionLog.rolledBack) {
+    throw new RollbackError(
+      409,
+      `ActionLog "${actionLog.id}" has already been rolled back.`
+    );
+  }
+
+  if (actionLog.snapshots.length === 0) {
+    throw new RollbackError(
+      409,
+      `ActionLog "${actionLog.id}" has no StateSnapshot to restore.`
+    );
+  }
 }
 
 /**
@@ -241,7 +304,143 @@ async function restoreActionLogInTx(
   return {
     updatedLog: { ...actionLog, rolledBack: true },
     restoredTransactions,
+    restoredFlags: [] as FeatureFlagSnapshot[],
   };
+}
+
+/**
+ * Executes HTTP-based drift detection and compensation outside any Prisma
+ * transaction so database connections are never held open across fetch().
+ */
+async function restoreRemoteConnectorActionLog(
+  actionLog: ActionLogWithSnapshots
+) {
+  validateRollbackEligible(actionLog);
+
+  const orderedSnapshots = [...actionLog.snapshots].reverse();
+  const parsedPairs: Array<{
+    snapshot: StateSnapshot;
+    beforeState: FeatureFlagSnapshot;
+    afterState: FeatureFlagSnapshot;
+  }> = [];
+
+  for (const snapshot of orderedSnapshots) {
+    if (snapshot.targetTable !== "MockFeatureFlag") {
+      throw new RollbackError(
+        400,
+        `Unsupported remote snapshot target table: ${snapshot.targetTable}`
+      );
+    }
+
+    if (!snapshot.afterStateJson) {
+      throw new RollbackError(
+        409,
+        `StateSnapshot "${snapshot.id}" has no afterStateJson (mutation did not complete).`
+      );
+    }
+
+    const beforeState = parseFeatureFlagSnapshot(
+      snapshot.beforeStateJson,
+      snapshot.id,
+      "beforeStateJson"
+    );
+    const afterState = parseFeatureFlagSnapshot(
+      snapshot.afterStateJson,
+      snapshot.id,
+      "afterStateJson"
+    );
+
+    let liveState: FeatureFlagSnapshot;
+    try {
+      liveState = await featureFlagAdapter.fetchBefore({
+        key: snapshot.targetRecordId,
+        enabled: beforeState.enabled,
+        rolloutPercent: beforeState.rolloutPercent,
+      });
+    } catch (error) {
+      if (error instanceof ConnectorUpstreamError) {
+        throw new RollbackError(
+          error.statusCode === 404 ? 404 : error.statusCode,
+          error.statusCode === 404
+            ? `Target MockFeatureFlag "${snapshot.targetRecordId}" not found.`
+            : error.message
+        );
+      }
+      throw error;
+    }
+
+    if (
+      liveState.enabled !== afterState.enabled ||
+      liveState.rolloutPercent !== afterState.rolloutPercent
+    ) {
+      throw new RollbackError(
+        409,
+        "State has drifted since this action; roll back newer actions first."
+      );
+    }
+
+    parsedPairs.push({ snapshot, beforeState, afterState });
+  }
+
+  const restoredFlags: FeatureFlagSnapshot[] = [];
+  for (const pair of parsedPairs) {
+    try {
+      const restored = await featureFlagAdapter.compensate(
+        {
+          key: pair.snapshot.targetRecordId,
+          enabled: pair.beforeState.enabled,
+          rolloutPercent: pair.beforeState.rolloutPercent,
+        },
+        pair.beforeState,
+        pair.afterState
+      );
+      restoredFlags.push(restored);
+    } catch (error) {
+      if (error instanceof ConnectorUpstreamError) {
+        throw new RollbackError(error.statusCode, error.message);
+      }
+      throw error;
+    }
+  }
+
+  const claimed = await prisma.actionLog.updateMany({
+    where: {
+      id: actionLog.id,
+      decision: "ALLOWED",
+      reversibility: "REVERSIBLE",
+      rolledBack: false,
+    },
+    data: { rolledBack: true },
+  });
+
+  if (claimed.count === 0) {
+    throw new RollbackError(
+      409,
+      `ActionLog "${actionLog.id}" has already been rolled back.`
+    );
+  }
+
+  return {
+    updatedLog: { ...actionLog, rolledBack: true },
+    restoredTransactions: [] as MockTransaction[],
+    restoredFlags,
+  };
+}
+
+async function restoreActionLogInTxWrapper(actionLogId: string) {
+  return prisma.$transaction(async (tx) => {
+    const actionLog = await tx.actionLog.findUnique({
+      where: { id: actionLogId },
+      include: { snapshots: true },
+    });
+
+    if (!actionLog) {
+      throw new RollbackError(404, `ActionLog "${actionLogId}" not found.`);
+    }
+
+    validateRollbackEligible(actionLog);
+    return restoreActionLogInTx(tx, actionLog);
+  });
 }
 
 export async function rollbackActionById(actionLogId: string) {
@@ -254,41 +453,28 @@ export async function rollbackActionById(actionLogId: string) {
     throw new RollbackError(404, `ActionLog "${actionLogId}" not found.`);
   }
 
-  return serializeAgentEvaluation(lookup.agentId, () =>
-    prisma.$transaction(async (tx) => {
-      const actionLog = await tx.actionLog.findUnique({
-        where: { id: actionLogId },
-        include: { snapshots: true },
-      });
+  return serializeAgentEvaluation(lookup.agentId, async () => {
+    const actionLog = await prisma.actionLog.findUnique({
+      where: { id: actionLogId },
+      include: { snapshots: true },
+    });
 
-      if (!actionLog) {
-        throw new RollbackError(404, `ActionLog "${actionLogId}" not found.`);
-      }
+    if (!actionLog) {
+      throw new RollbackError(404, `ActionLog "${actionLogId}" not found.`);
+    }
 
-      if (actionLog.reversibility !== "REVERSIBLE") {
-        throw new RollbackError(
-          400,
-          "Action is NON_REVERSIBLE; payment refunds cannot be rolled back."
-        );
-      }
+    validateRollbackEligible(actionLog);
 
-      if (actionLog.decision !== "ALLOWED") {
-        throw new RollbackError(
-          400,
-          `Cannot roll back action with decision "${actionLog.decision}".`
-        );
-      }
+    const hasRemoteFlagSnapshot = actionLog.snapshots.some(
+      (snap) => snap.targetTable === "MockFeatureFlag"
+    );
 
-      if (actionLog.rolledBack) {
-        throw new RollbackError(
-          409,
-          `ActionLog "${actionLogId}" has already been rolled back.`
-        );
-      }
+    if (hasRemoteFlagSnapshot) {
+      return restoreRemoteConnectorActionLog(actionLog);
+    }
 
-      return restoreActionLogInTx(tx, actionLog);
-    })
-  );
+    return restoreActionLogInTxWrapper(actionLogId);
+  });
 }
 
 export async function rollbackAllForAgent(agentId: string) {
@@ -319,16 +505,24 @@ export async function rollbackAllForAgent(agentId: string) {
 
     const actionLogIds: string[] = [];
     const restoredMap = new Map<string, MockTransaction>();
+    const restoredFlagsMap = new Map<string, FeatureFlagSnapshot>();
     const failed: Array<{ actionLogId: string; error: string }> = [];
 
     for (const log of reversibleLogs) {
       try {
-        const { restoredTransactions } = await prisma.$transaction((tx) =>
-          restoreActionLogInTx(tx, log)
+        const hasRemoteFlagSnapshot = log.snapshots.some(
+          (snap) => snap.targetTable === "MockFeatureFlag"
         );
+        const res = hasRemoteFlagSnapshot
+          ? await restoreRemoteConnectorActionLog(log)
+          : await prisma.$transaction((tx) => restoreActionLogInTx(tx, log));
+
         actionLogIds.push(log.id);
-        for (const txn of restoredTransactions) {
+        for (const txn of res.restoredTransactions) {
           restoredMap.set(txn.id, txn);
+        }
+        for (const flag of res.restoredFlags) {
+          restoredFlagsMap.set(flag.key, flag);
         }
       } catch (error) {
         failed.push({
@@ -346,6 +540,7 @@ export async function rollbackAllForAgent(agentId: string) {
       rolledBackCount: actionLogIds.length,
       actionLogIds,
       restoredTransactions: Array.from(restoredMap.values()),
+      restoredFlags: Array.from(restoredFlagsMap.values()),
       failed,
     };
   });

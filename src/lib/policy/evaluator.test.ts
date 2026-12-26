@@ -116,6 +116,7 @@ describe("evaluateRefundPolicy", () => {
     });
     expect(sixthResult.allowed).toBe(false);
     expect(sixthResult.decision).toBe("BLOCKED_LOOP");
+    expect(sixthResult.burstExceeded).toBe(false);
     expect(sixthResult.internalReason).toContain("5/5");
     expect(sixthResult.publicReason).not.toMatch(/\d/);
   });
@@ -195,6 +196,7 @@ describe("evaluateRefundPolicy", () => {
 
     expect(result.allowed).toBe(false);
     expect(result.decision).toBe("BLOCKED_LOOP");
+    expect(result.burstExceeded).toBe(true);
     expect(result.internalReason).toContain("anti-enumeration burst limit");
     expect(result.publicReason).not.toMatch(/\d/);
   });
@@ -256,5 +258,50 @@ describe("evaluateRefundPolicy", () => {
     });
     expect(inactiveRuleResult.allowed).toBe(false);
     expect(inactiveRuleResult.decision).toBe("BLOCKED_POLICY");
+  });
+
+  it("escalates refunds between maxRefundCents and hardBlockRefundCents as PENDING_APPROVAL and hard-blocks above hardBlockRefundCents", () => {
+    const tieredRule: PolicyRuleData = {
+      ...BASE_RULE,
+      maxRefundCents: 15000,
+      hardBlockRefundCents: 30000,
+      maxRollingSpendCents: 50000,
+    };
+
+    const escalated = evaluateRefundPolicy({
+      agentId: "support-agent-01",
+      amountCents: 22500,
+      rule: tieredRule,
+      recentActionTimestamps: [],
+      recentAllowedSpendCents: 0,
+      now,
+    });
+    expect(escalated.allowed).toBe(false);
+    expect(escalated.decision).toBe("PENDING_APPROVAL");
+    expect(escalated.internalReason).toContain("$225.00");
+    expect(escalated.publicReason).not.toMatch(/\d/);
+
+    const hardBlocked = evaluateRefundPolicy({
+      agentId: "rogue-agent-01",
+      amountCents: 30001,
+      rule: tieredRule,
+      recentActionTimestamps: [],
+      recentAllowedSpendCents: 0,
+      now,
+    });
+    expect(hardBlocked.allowed).toBe(false);
+    expect(hardBlocked.decision).toBe("BLOCKED_POLICY");
+    expect(hardBlocked.publicReason).not.toMatch(/\d/);
+
+    const budgetBlocked = evaluateRefundPolicy({
+      agentId: "support-agent-01",
+      amountCents: 22500,
+      rule: tieredRule,
+      recentActionTimestamps: [],
+      recentAllowedSpendCents: 30000,
+      now,
+    });
+    expect(budgetBlocked.allowed).toBe(false);
+    expect(budgetBlocked.decision).toBe("BLOCKED_BUDGET");
   });
 });

@@ -33,9 +33,11 @@ model PolicyRule {
   id                   String   @id @default(cuid())
   name                 String   @unique
   maxRefundCents       Int      @default(15000)
+  hardBlockRefundCents Int      @default(30000)
   maxActionsPerMinute  Int      @default(5)
   maxRollingSpendCents Int      @default(30000)
   rollingWindowMinutes Int      @default(60)
+  enforcementMode      String   @default("ENFORCE")
   globalKillSwitch     Boolean  @default(false)
   active               Boolean  @default(true)
   updatedAt            DateTime @default(now()) @updatedAt
@@ -67,21 +69,53 @@ model ActionLog {
   endpoint             String
   payloadJson          String
   amountCents          Int?
-  decision             String
-  reason               String
-  reversibility        String          @default("NON_REVERSIBLE")
+  decision                 String
+  reason                   String
+  enforcementMode          String          @default("ENFORCE")
+  shadowWouldBlockDecision String?
+  reversibility            String          @default("NON_REVERSIBLE")
   idempotencyKey       String?
   clientIdempotencyKey String?
   httpStatus           Int             @default(200)
   upstreamStatus       Int?
   upstreamRefundId     String?
   responseJson         String?
-  rolledBack           Boolean         @default(false)
-  createdAt            DateTime        @default(now())
-  snapshots            StateSnapshot[]
+  rolledBack               Boolean          @default(false)
+  createdAt                DateTime         @default(now())
+  snapshots                StateSnapshot[]
+  approvalRequest          ApprovalRequest?
 
   @@unique([agentId, idempotencyKey])
   @@index([agentId, createdAt])
+  @@index([createdAt, id])
+}
+
+model ApprovalRequest {
+  id                   String    @id @default(cuid())
+  actionLogId          String    @unique
+  actionLog            ActionLog @relation(fields: [actionLogId], references: [id], onDelete: Cascade)
+  agentId              String
+  transactionId        String
+  amountCents          Int
+  customerEmail        String
+  currency             String    @default("USD")
+  status               String    @default("PENDING")
+  reviewer             String?
+  reviewNote           String?
+  executionActionLogId String?
+  expiresAt            DateTime
+  createdAt            DateTime  @default(now())
+  decidedAt            DateTime?
+
+  @@index([status, createdAt])
+}
+
+model MockFeatureFlag {
+  key            String   @id
+  enabled        Boolean  @default(false)
+  rolloutPercent Int      @default(0)
+  description    String
+  updatedAt      DateTime @updatedAt
 }
 
 model StateSnapshot {

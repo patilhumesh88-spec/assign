@@ -1,8 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { ActionLog, StateSnapshot } from "@prisma/client";
 import { NextResponse } from "next/server";
-import { z } from "zod";
 import { verifyAgentKey } from "@/lib/auth/agent";
+import {
+  executeUpstreamRefundHttp,
+  fetchUpstreamTransactionMetaHttp,
+  getServerUpstreamSecret,
+  resolveUpstreamBaseUrl,
+} from "@/lib/connectors/stripe-http";
 import { prisma } from "@/lib/db";
 import { parseJsonBody, zodValidationError } from "@/lib/http";
 import {
@@ -15,63 +20,18 @@ import { serializeAgentEvaluation } from "@/lib/snapshot/service";
 export const dynamic = "force-dynamic";
 
 const ENDPOINT_LABEL = "/api/proxy/refund";
-const DEV_FALLBACK_UPSTREAM_SECRET = "rg_upstream_dev_secret";
-const DEV_FALLBACK_UPSTREAM_BASE_URL = "http://127.0.0.1:3000";
+const APPROVAL_TTL_MS = 30 * 60_000;
 
 const TERMINAL_CACHE_DECISIONS = new Set([
   "ALLOWED",
+  "SHADOW_WOULD_BLOCK",
+  "PENDING_APPROVAL",
   "TARGET_REJECTED",
   "BLOCKED_POLICY",
 ]);
 
-const UpstreamTransactionMetaSchema = z.object({
-  transaction: z.object({
-    id: z.string().min(1),
-    customerEmail: z.string().email(),
-    currency: z.string().min(1),
-    amountCents: z.number().int(),
-    refundedCents: z.number().int(),
-    status: z.string(),
-  }),
-});
-
-const UpstreamSuccessSchema = z.object({
-  refund: z
-    .object({
-      id: z.string().min(1),
-      transactionId: z.string().min(1),
-      amountCents: z.number().int(),
-      idempotencyKey: z.string().min(1),
-    })
-    .passthrough(),
-  transaction: z.record(z.string(), z.unknown()),
-  idempotentReplay: z.boolean().optional(),
-});
-
-function getServerUpstreamSecret(): string | null {
-  const configured = process.env.UPSTREAM_STRIPE_SECRET?.trim();
-  if (configured) return configured;
-  if (process.env.NODE_ENV !== "production") return DEV_FALLBACK_UPSTREAM_SECRET;
-  return null;
-}
-
-function resolveUpstreamBaseUrl(): string | null {
-  const configured = process.env.UPSTREAM_STRIPE_BASE_URL?.trim();
-  if (configured) {
-    try {
-      const parsed = new URL(configured);
-      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-        return parsed.origin;
-      }
-      return null;
-    } catch {
-      return null;
-    }
-  }
-  if (process.env.NODE_ENV !== "production") {
-    return DEV_FALLBACK_UPSTREAM_BASE_URL;
-  }
-  return null;
+function shouldEmitShadowDebugHeader(): boolean {
+  return process.env.REWINDGUARD_DEBUG_HEADERS === "true";
 }
 
 function buildReplayResponse(
@@ -87,24 +47,52 @@ function buildReplayResponse(
     );
   }
 
+  const publicDecision =
+    existingLog.decision === "SHADOW_WOULD_BLOCK"
+      ? "ALLOWED"
+      : existingLog.decision;
+  const fallbackReason =
+    existingLog.decision === "SHADOW_WOULD_BLOCK" ||
+    existingLog.decision === "ALLOWED"
+      ? "Approved by RewindGuard execution policy."
+      : existingLog.decision === "PENDING_APPROVAL"
+        ? "Refund requires human operator approval."
+        : "Action blocked by execution policy.";
+
   let storedPayload: Record<string, unknown> = {
-    allowed: existingLog.decision === "ALLOWED",
-    decision: existingLog.decision,
-    reason:
-      existingLog.decision === "ALLOWED"
-        ? "Approved by RewindGuard execution policy."
-        : "Action blocked by execution policy.",
+    allowed:
+      existingLog.decision === "ALLOWED" ||
+      existingLog.decision === "SHADOW_WOULD_BLOCK",
+    decision: publicDecision,
+    reason: fallbackReason,
   };
 
   if (existingLog.responseJson) {
     try {
       const parsed: unknown = JSON.parse(existingLog.responseJson);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        storedPayload = parsed as Record<string, unknown>;
+        storedPayload = {
+          ...(parsed as Record<string, unknown>),
+          decision:
+            existingLog.decision === "SHADOW_WOULD_BLOCK"
+              ? "ALLOWED"
+              : (parsed as Record<string, unknown>).decision,
+        };
       }
     } catch {
       // Fallback to redacted payload if responseJson cannot be parsed
     }
+  }
+
+  const headers: Record<string, string> = { "X-Idempotent-Replay": "true" };
+  if (
+    existingLog.enforcementMode === "SHADOW" &&
+    shouldEmitShadowDebugHeader()
+  ) {
+    headers["X-RewindGuard-Mode"] = "shadow";
+  }
+  if (existingLog.decision === "PENDING_APPROVAL") {
+    headers["X-RewindGuard-Do-Not-Retry"] = "true";
   }
 
   return NextResponse.json(
@@ -116,7 +104,7 @@ function buildReplayResponse(
     },
     {
       status: existingLog.httpStatus,
-      headers: { "X-Idempotent-Replay": "true" },
+      headers,
     }
   );
 }
@@ -129,6 +117,8 @@ async function createAuditAndRespond(params: {
   effectiveKey: string;
   decision:
     | "ALLOWED"
+    | "SHADOW_WOULD_BLOCK"
+    | "PENDING_APPROVAL"
     | "BLOCKED_KILL_SWITCH"
     | "BLOCKED_POLICY"
     | "BLOCKED_LOOP"
@@ -139,15 +129,23 @@ async function createAuditAndRespond(params: {
     | "UPSTREAM_TIMEOUT";
   internalReason: string;
   publicReason: string;
+  enforcementMode: "ENFORCE" | "SHADOW";
+  shadowWouldBlockDecision?: string | null;
   httpStatus: number;
   upstreamStatus: number | null;
   upstreamRefundId?: string | null;
   extraPublicBody?: Record<string, unknown>;
+  responseHeaders?: Record<string, string>;
 }) {
   const isTerminalCacheable = TERMINAL_CACHE_DECISIONS.has(params.decision);
+  // Never expose internal SHADOW_WOULD_BLOCK telemetry to calling agents
+  const agentFacingDecision =
+    params.decision === "SHADOW_WOULD_BLOCK" ? "ALLOWED" : params.decision;
   const responseBody: Record<string, unknown> = {
-    allowed: params.decision === "ALLOWED",
-    decision: params.decision,
+    allowed:
+      params.decision === "ALLOWED" ||
+      params.decision === "SHADOW_WOULD_BLOCK",
+    decision: agentFacingDecision,
     reason: params.publicReason,
     ...params.extraPublicBody,
   };
@@ -160,6 +158,8 @@ async function createAuditAndRespond(params: {
       amountCents: params.amountCents,
       decision: params.decision,
       reason: params.internalReason,
+      enforcementMode: params.enforcementMode,
+      shadowWouldBlockDecision: params.shadowWouldBlockDecision ?? null,
       reversibility: "NON_REVERSIBLE",
       idempotencyKey: isTerminalCacheable ? params.effectiveKey : null,
       clientIdempotencyKey: params.clientIdempotencyKey,
@@ -177,7 +177,10 @@ async function createAuditAndRespond(params: {
       actionLogId: actionLog.id,
       agentId: actionLog.agentId,
     },
-    { status: params.httpStatus }
+    {
+      status: params.httpStatus,
+      headers: params.responseHeaders,
+    }
   );
 }
 
@@ -265,7 +268,13 @@ export async function POST(request: Request) {
           where: {
             agentId: agent.agentId,
             decision: {
-              in: ["ALLOWED", "UPSTREAM_ERROR", "UPSTREAM_TIMEOUT"],
+              in: [
+                "ALLOWED",
+                "SHADOW_WOULD_BLOCK",
+                "APPROVED_EXECUTED",
+                "UPSTREAM_ERROR",
+                "UPSTREAM_TIMEOUT",
+              ],
             },
             createdAt: { gte: rateWindowStart },
           },
@@ -295,7 +304,9 @@ export async function POST(request: Request) {
       _sum: { amountCents: true },
       where: {
         agentId: agent.agentId,
-        decision: "ALLOWED",
+        decision: {
+          in: ["ALLOWED", "SHADOW_WOULD_BLOCK", "APPROVED_EXECUTED"],
+        },
         createdAt: { gte: budgetWindowStart },
       },
     });
@@ -311,7 +322,30 @@ export async function POST(request: Request) {
       now,
     });
 
-    if (!evaluation.allowed) {
+    const enforcementMode: "ENFORCE" | "SHADOW" =
+      activeRule?.active && activeRule.enforcementMode === "SHADOW"
+        ? "SHADOW"
+        : "ENFORCE";
+    const isShadowEligibleDecision =
+      evaluation.decision === "BLOCKED_POLICY" ||
+      evaluation.decision === "PENDING_APPROVAL" ||
+      evaluation.decision === "BLOCKED_BUDGET" ||
+      (evaluation.decision === "BLOCKED_LOOP" && !evaluation.burstExceeded);
+    const shadowedDecision =
+      enforcementMode === "SHADOW" &&
+      !evaluation.allowed &&
+      Boolean(activeRule?.active) &&
+      Number.isInteger(amountCents) &&
+      amountCents > 0 &&
+      isShadowEligibleDecision
+        ? evaluation.decision
+        : null;
+
+    const isPendingEscalation =
+      enforcementMode === "ENFORCE" &&
+      evaluation.decision === "PENDING_APPROVAL";
+
+    if (!evaluation.allowed && !shadowedDecision && !isPendingEscalation) {
       const httpStatus = evaluation.decision === "BLOCKED_LOOP" ? 429 : 403;
       return createAuditAndRespond({
         agentId: agent.agentId,
@@ -322,107 +356,37 @@ export async function POST(request: Request) {
         decision: evaluation.decision,
         internalReason: evaluation.internalReason,
         publicReason: evaluation.publicReason,
+        enforcementMode,
+        shadowWouldBlockDecision: null,
         httpStatus,
         upstreamStatus: null,
       });
     }
 
     // Verify ownership & currency against upstream target metadata over HTTP
-    let metaRes: Response;
-    try {
-      metaRes = await fetch(
-        `${upstreamBaseUrl}/api/mock-stripe/transactions/${encodeURIComponent(transactionId)}`,
-        {
-          method: "GET",
-          headers: {
-            Authorization: `Bearer ${upstreamSecret}`,
-          },
-          signal: AbortSignal.timeout(5000),
-        }
-      );
-    } catch (error) {
-      const isTimeout =
-        error instanceof Error &&
-        (error.name === "TimeoutError" || error.name === "AbortError");
-      const decision = isTimeout ? "UPSTREAM_TIMEOUT" : "UPSTREAM_ERROR";
-      const status = isTimeout ? 504 : 502;
-      const reason = isTimeout
-        ? "Upstream transaction lookup timed out after 5000ms."
-        : error instanceof Error
-          ? `Upstream transaction lookup failed: ${error.message}`
-          : "Upstream transaction lookup failed.";
-
+    const metaResult = await fetchUpstreamTransactionMetaHttp({
+      upstreamBaseUrl,
+      upstreamSecret,
+      transactionId,
+    });
+    if (!metaResult.ok) {
       return createAuditAndRespond({
         agentId: agent.agentId,
         payloadJson,
         amountCents,
         clientIdempotencyKey,
         effectiveKey,
-        decision,
-        internalReason: reason,
-        publicReason: "Upstream payment provider temporarily unavailable.",
-        httpStatus: status,
-        upstreamStatus: null,
+        decision: metaResult.decision,
+        internalReason: metaResult.internalReason,
+        publicReason: metaResult.publicReason,
+        enforcementMode,
+        shadowWouldBlockDecision: shadowedDecision,
+        httpStatus: metaResult.httpStatus,
+        upstreamStatus: metaResult.upstreamStatus,
       });
     }
 
-    if (metaRes.status === 404) {
-      const reason = `MockTransaction "${transactionId}" not found.`;
-      return createAuditAndRespond({
-        agentId: agent.agentId,
-        payloadJson,
-        amountCents,
-        clientIdempotencyKey,
-        effectiveKey,
-        decision: "TARGET_REJECTED",
-        internalReason: reason,
-        publicReason: "Target transaction could not be found.",
-        httpStatus: 404,
-        upstreamStatus: 404,
-      });
-    }
-
-    if (!metaRes.ok) {
-      const reason = `Upstream transaction lookup failed with HTTP ${metaRes.status}.`;
-      return createAuditAndRespond({
-        agentId: agent.agentId,
-        payloadJson,
-        amountCents,
-        clientIdempotencyKey,
-        effectiveKey,
-        decision: "UPSTREAM_ERROR",
-        internalReason: reason,
-        publicReason: "Upstream payment provider returned an error.",
-        httpStatus: 502,
-        upstreamStatus: metaRes.status,
-      });
-    }
-
-    let metaJson: unknown = null;
-    try {
-      metaJson = await metaRes.json();
-    } catch {
-      metaJson = null;
-    }
-
-    const parsedMeta = UpstreamTransactionMetaSchema.safeParse(metaJson);
-    if (!parsedMeta.success) {
-      return createAuditAndRespond({
-        agentId: agent.agentId,
-        payloadJson,
-        amountCents,
-        clientIdempotencyKey,
-        effectiveKey,
-        decision: "UPSTREAM_ERROR",
-        internalReason:
-          "Upstream transaction lookup returned an invalid response payload.",
-        publicReason: "Upstream payment provider returned an invalid payload.",
-        httpStatus: 502,
-        upstreamStatus: 502,
-      });
-    }
-
-    const targetMeta = parsedMeta.data.transaction;
+    const targetMeta = metaResult.transaction;
     if (
       targetMeta.customerEmail.toLowerCase() !== normalizedEmail ||
       targetMeta.currency.toUpperCase() !== currency
@@ -437,147 +401,156 @@ export async function POST(request: Request) {
         internalReason: `Ownership precondition failed on ${transactionId}: expected ${targetMeta.customerEmail} (${targetMeta.currency}), received ${normalizedEmail} (${currency}).`,
         publicReason:
           "Ownership or currency precondition failed for target transaction.",
+        enforcementMode,
+        shadowWouldBlockDecision: null,
         httpStatus: 403,
         upstreamStatus: null,
       });
     }
 
-    const upstreamHeaders: Record<string, string> = {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${upstreamSecret}`,
-      "Idempotency-Key": effectiveKey,
-    };
-    if (simulatedError) {
-      upstreamHeaders["X-Mock-Simulate-Error"] = simulatedError;
-    }
-
-    let upstreamRes: Response;
-    try {
-      upstreamRes = await fetch(`${upstreamBaseUrl}/api/mock-stripe/refund`, {
-        method: "POST",
-        headers: upstreamHeaders,
-        body: JSON.stringify({ transactionId, amountCents }),
-        signal: AbortSignal.timeout(5000),
-      });
-    } catch (error) {
-      const isTimeout =
-        error instanceof Error &&
-        (error.name === "TimeoutError" || error.name === "AbortError");
-      const decision = isTimeout ? "UPSTREAM_TIMEOUT" : "UPSTREAM_ERROR";
-      const status = isTimeout ? 504 : 502;
-      const reason = isTimeout
-        ? "Upstream payment provider timed out after 5000ms."
-        : error instanceof Error
-          ? `Upstream HTTP call failed: ${error.message}`
-          : "Upstream HTTP call failed.";
-
-      return createAuditAndRespond({
-        agentId: agent.agentId,
-        payloadJson,
-        amountCents,
-        clientIdempotencyKey,
-        effectiveKey,
-        decision,
-        internalReason: reason,
-        publicReason: isTimeout
-          ? "Upstream payment provider timed out."
-          : "Upstream payment provider error.",
-        httpStatus: status,
-        upstreamStatus: null,
-      });
-    }
-
-    let upstreamData: unknown = null;
-    try {
-      upstreamData = await upstreamRes.json();
-    } catch {
-      upstreamData = null;
-    }
-
-    const upstreamErrorMsg =
-      upstreamData &&
-      typeof upstreamData === "object" &&
-      "error" in upstreamData &&
-      typeof (upstreamData as { error: unknown }).error === "string"
-        ? (upstreamData as { error: string }).error
-        : null;
-
-    if (upstreamRes.status === 200) {
-      const parsedSuccess = UpstreamSuccessSchema.safeParse(upstreamData);
-      if (!parsedSuccess.success) {
-        return createAuditAndRespond({
-          agentId: agent.agentId,
-          payloadJson,
-          amountCents,
-          clientIdempotencyKey,
-          effectiveKey,
-          decision: "UPSTREAM_ERROR",
-          internalReason:
-            "Upstream payment provider returned an invalid refund payload.",
-          publicReason: "Upstream payment provider returned an invalid payload.",
-          httpStatus: 502,
-          upstreamStatus: 502,
+    // Pause mid-tier refunds for human approval without calling upstream refund endpoint
+    if (isPendingEscalation) {
+      const expiresAt = new Date(now.getTime() + APPROVAL_TTL_MS);
+      const created = await prisma.$transaction(async (tx) => {
+        const actionLog = await tx.actionLog.create({
+          data: {
+            agentId: agent.agentId,
+            endpoint: ENDPOINT_LABEL,
+            payloadJson,
+            amountCents,
+            decision: "PENDING_APPROVAL",
+            reason: evaluation.internalReason,
+            enforcementMode: "ENFORCE",
+            shadowWouldBlockDecision: null,
+            reversibility: "NON_REVERSIBLE",
+            idempotencyKey: effectiveKey,
+            clientIdempotencyKey,
+            httpStatus: 202,
+            upstreamStatus: null,
+            upstreamRefundId: null,
+            rolledBack: false,
+          },
         });
-      }
 
-      const { refund, transaction, idempotentReplay } = parsedSuccess.data;
+        const approval = await tx.approvalRequest.create({
+          data: {
+            actionLogId: actionLog.id,
+            agentId: agent.agentId,
+            transactionId,
+            amountCents,
+            customerEmail: normalizedEmail,
+            currency,
+            status: "PENDING",
+            expiresAt,
+          },
+        });
+
+        const escalationBody = {
+          allowed: false,
+          decision: "PENDING_APPROVAL",
+          status: "PENDING_APPROVAL",
+          approvalId: approval.id,
+          actionLogId: actionLog.id,
+          agentId: actionLog.agentId,
+          do_not_retry: true,
+          retry_allowed: false,
+          agent_instruction:
+            "Execution paused for human approval. Do NOT retry this tool call or alter refund amounts; inform the user that approval is pending.",
+          reason: evaluation.publicReason,
+        };
+
+        await tx.actionLog.update({
+          where: { id: actionLog.id },
+          data: { responseJson: JSON.stringify(escalationBody) },
+        });
+
+        return escalationBody;
+      });
+
+      return NextResponse.json(created, {
+        status: 202,
+        headers: { "X-RewindGuard-Do-Not-Retry": "true" },
+      });
+    }
+
+    const upstreamResult = await executeUpstreamRefundHttp({
+      upstreamBaseUrl,
+      upstreamSecret,
+      transactionId,
+      amountCents,
+      idempotencyKey: effectiveKey,
+      simulatedError,
+    });
+
+    if (!upstreamResult.ok) {
       return createAuditAndRespond({
         agentId: agent.agentId,
         payloadJson,
         amountCents,
         clientIdempotencyKey,
         effectiveKey,
-        decision: "ALLOWED",
-        internalReason: evaluation.internalReason,
-        publicReason: evaluation.publicReason,
+        decision: upstreamResult.decision,
+        internalReason: upstreamResult.internalReason,
+        publicReason: upstreamResult.publicReason,
+        enforcementMode,
+        shadowWouldBlockDecision: shadowedDecision,
+        httpStatus: upstreamResult.httpStatus,
+        upstreamStatus: upstreamResult.upstreamStatus,
+        extraPublicBody: upstreamResult.targetError
+          ? { error: upstreamResult.targetError }
+          : undefined,
+      });
+    }
+
+    const shadowHeaders =
+      enforcementMode === "SHADOW" && shouldEmitShadowDebugHeader()
+        ? { "X-RewindGuard-Mode": "shadow" }
+        : undefined;
+
+    if (shadowedDecision) {
+      return createAuditAndRespond({
+        agentId: agent.agentId,
+        payloadJson,
+        amountCents,
+        clientIdempotencyKey,
+        effectiveKey,
+        decision: "SHADOW_WOULD_BLOCK",
+        internalReason: `[SHADOW] ${evaluation.internalReason}`,
+        publicReason: "Approved by RewindGuard execution policy.",
+        enforcementMode: "SHADOW",
+        shadowWouldBlockDecision: shadowedDecision,
         httpStatus: 200,
         upstreamStatus: 200,
-        upstreamRefundId: refund.id,
+        upstreamRefundId: upstreamResult.refund.id,
         extraPublicBody: {
-          refund,
-          transaction,
-          idempotentReplay: Boolean(idempotentReplay),
+          refund: upstreamResult.refund,
+          transaction: upstreamResult.transaction,
+          idempotentReplay: upstreamResult.idempotentReplay,
         },
+        responseHeaders: shadowHeaders,
       });
     }
 
-    if (
-      upstreamRes.status === 400 ||
-      upstreamRes.status === 404 ||
-      upstreamRes.status === 409
-    ) {
-      const reason =
-        upstreamErrorMsg ??
-        `Upstream target rejected request with HTTP ${upstreamRes.status}.`;
-      return createAuditAndRespond({
-        agentId: agent.agentId,
-        payloadJson,
-        amountCents,
-        clientIdempotencyKey,
-        effectiveKey,
-        decision: "TARGET_REJECTED",
-        internalReason: reason,
-        publicReason: reason,
-        httpStatus: upstreamRes.status,
-        upstreamStatus: upstreamRes.status,
-        extraPublicBody: { error: reason },
-      });
-    }
-
-    const reason =
-      upstreamErrorMsg ??
-      `Upstream payment provider error (HTTP ${upstreamRes.status}).`;
     return createAuditAndRespond({
       agentId: agent.agentId,
       payloadJson,
       amountCents,
       clientIdempotencyKey,
       effectiveKey,
-      decision: "UPSTREAM_ERROR",
-      internalReason: reason,
-      publicReason: "Upstream payment provider error.",
-      httpStatus: 502,
-      upstreamStatus: upstreamRes.status,
+      decision: "ALLOWED",
+      internalReason: evaluation.internalReason,
+      publicReason: evaluation.publicReason,
+      enforcementMode,
+      shadowWouldBlockDecision: null,
+      httpStatus: 200,
+      upstreamStatus: 200,
+      upstreamRefundId: upstreamResult.refund.id,
+      extraPublicBody: {
+        refund: upstreamResult.refund,
+        transaction: upstreamResult.transaction,
+        idempotentReplay: upstreamResult.idempotentReplay,
+      },
+      responseHeaders: shadowHeaders,
     });
   });
 }

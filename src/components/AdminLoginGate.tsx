@@ -4,29 +4,24 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 
 interface AdminLoginGateProps {
-  devSecretHint?: string;
+  allowDevQuickUnlock?: boolean;
 }
 
-export function AdminLoginGate({ devSecretHint }: AdminLoginGateProps) {
+export function AdminLoginGate({
+  allowDevQuickUnlock = false,
+}: AdminLoginGateProps) {
   const router = useRouter();
   const [secret, setSecret] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  async function handleUnlock(e: React.FormEvent) {
-    e.preventDefault();
-    setError(null);
-    if (!secret.trim()) {
-      setError("Enter the admin secret to unlock the firewall console.");
-      return;
-    }
-
+  async function submitSessionRequest(payload: Record<string, unknown>) {
     setSubmitting(true);
     try {
       const res = await fetch("/api/admin/session", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ secret: secret.trim() }),
+        body: JSON.stringify(payload),
       });
       const body = (await res.json()) as {
         authenticated?: boolean;
@@ -42,6 +37,22 @@ export function AdminLoginGate({ devSecretHint }: AdminLoginGateProps) {
     } finally {
       setSubmitting(false);
     }
+  }
+
+  async function handleUnlock(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    if (!secret.trim()) {
+      setError("Enter the admin secret to unlock the firewall console.");
+      return;
+    }
+
+    await submitSessionRequest({ secret: secret.trim() });
+  }
+
+  async function handleDevQuickUnlock() {
+    setError(null);
+    await submitSessionRequest({ devQuickUnlock: true });
   }
 
   return (
@@ -93,13 +104,14 @@ export function AdminLoginGate({ devSecretHint }: AdminLoginGateProps) {
             {submitting ? "Unlocking..." : "Unlock Console"}
           </button>
 
-          {devSecretHint && (
+          {allowDevQuickUnlock && (
             <div className="flex items-center justify-between rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
               <span>Local dev mode active</span>
               <button
                 type="button"
-                onClick={() => setSecret(devSecretHint)}
-                className="font-mono font-semibold text-slate-900 underline underline-offset-2 hover:text-slate-700"
+                disabled={submitting}
+                onClick={() => void handleDevQuickUnlock()}
+                className="font-mono font-semibold text-slate-900 underline underline-offset-2 hover:text-slate-700 disabled:opacity-50"
               >
                 Use Local Dev Secret
               </button>

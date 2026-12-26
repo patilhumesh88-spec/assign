@@ -28,6 +28,10 @@ export async function POST(request: Request) {
         agentId: result.agentId,
         rolledBackCount: result.rolledBackCount,
         actionLogIds: result.actionLogIds,
+        restoredIds: [
+          ...result.restoredTransactions.map((t) => t.id),
+          ...result.restoredFlags.map((f) => f.key),
+        ],
         failedCount: result.failed.length,
       },
     });

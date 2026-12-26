@@ -28,13 +28,17 @@ export async function POST(
         mode: "SINGLE",
         actionLogId: result.updatedLog.id,
         agentId: result.updatedLog.agentId,
-        restoredIds: result.restoredTransactions.map((t) => t.id),
+        restoredIds: [
+          ...result.restoredTransactions.map((t) => t.id),
+          ...result.restoredFlags.map((f) => f.key),
+        ],
       },
     });
     return NextResponse.json(
       {
         actionLog: result.updatedLog,
         restoredTransactions: result.restoredTransactions,
+        restoredFlags: result.restoredFlags,
       },
       { status: 200 }
     );

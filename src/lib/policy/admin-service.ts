@@ -1,5 +1,10 @@
 import { prisma } from "@/lib/db";
-import type { KillSwitchRequest, PolicyUpdateInput } from "./schemas";
+import { replayPolicyAgainstLogs } from "./replay";
+import type {
+  KillSwitchRequest,
+  PolicyReplayRequest,
+  PolicyUpdateInput,
+} from "./schemas";
 
 export class ControlPlaneError extends Error {
   constructor(
@@ -22,8 +27,16 @@ export async function updatePolicyWithAudit(params: {
         orderBy: { id: "asc" },
       })) ?? (await tx.policyRule.findFirst({ orderBy: { id: "asc" } }));
 
+    const nextHardBlockRefundCents = Math.max(
+      params.input.maxRefundCents,
+      params.input.hardBlockRefundCents ??
+        existing?.hardBlockRefundCents ??
+        30000
+    );
+
     const nextData = {
       maxRefundCents: params.input.maxRefundCents,
+      hardBlockRefundCents: nextHardBlockRefundCents,
       maxActionsPerMinute: params.input.maxActionsPerMinute,
       maxRollingSpendCents:
         params.input.maxRollingSpendCents ??
@@ -33,6 +46,8 @@ export async function updatePolicyWithAudit(params: {
         params.input.rollingWindowMinutes ??
         existing?.rollingWindowMinutes ??
         60,
+      enforcementMode:
+        params.input.enforcementMode ?? existing?.enforcementMode ?? "ENFORCE",
       active: true,
     };
 
@@ -57,16 +72,20 @@ export async function updatePolicyWithAudit(params: {
           before: existing
             ? {
                 maxRefundCents: existing.maxRefundCents,
+                hardBlockRefundCents: existing.hardBlockRefundCents,
                 maxActionsPerMinute: existing.maxActionsPerMinute,
                 maxRollingSpendCents: existing.maxRollingSpendCents,
                 rollingWindowMinutes: existing.rollingWindowMinutes,
+                enforcementMode: existing.enforcementMode,
               }
             : null,
           after: {
             maxRefundCents: rule.maxRefundCents,
+            hardBlockRefundCents: rule.hardBlockRefundCents,
             maxActionsPerMinute: rule.maxActionsPerMinute,
             maxRollingSpendCents: rule.maxRollingSpendCents,
             rollingWindowMinutes: rule.rollingWindowMinutes,
+            enforcementMode: rule.enforcementMode,
           },
         }),
       },
@@ -164,4 +183,51 @@ export async function recordRollbackAudit(params: {
       detailsJson: JSON.stringify(params.details),
     },
   });
+}
+
+const MAX_REPLAY_SCAN_LOGS = 5000;
+
+export async function runHistoricalPolicyReplay(input: PolicyReplayRequest) {
+  const lookbackStart = new Date(
+    Date.now() - input.lookbackHours * 60 * 60 * 1000
+  );
+  const rawLogs = await prisma.actionLog.findMany({
+    where: {
+      createdAt: { gte: lookbackStart },
+      ...(input.agentId ? { agentId: input.agentId } : {}),
+    },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    take: MAX_REPLAY_SCAN_LOGS + 1,
+    select: {
+      id: true,
+      agentId: true,
+      amountCents: true,
+      decision: true,
+      createdAt: true,
+    },
+  });
+
+  const truncated = rawLogs.length > MAX_REPLAY_SCAN_LOGS;
+  const boundedLogs = truncated
+    ? rawLogs.slice(0, MAX_REPLAY_SCAN_LOGS)
+    : rawLogs;
+
+  const report = replayPolicyAgainstLogs({
+    candidateRule: {
+      maxRefundCents: input.maxRefundCents,
+      hardBlockRefundCents:
+        input.hardBlockRefundCents ?? input.maxRefundCents,
+      maxActionsPerMinute: input.maxActionsPerMinute,
+      maxRollingSpendCents: input.maxRollingSpendCents,
+      rollingWindowMinutes: input.rollingWindowMinutes,
+    },
+    logs: boundedLogs,
+  });
+
+  return {
+    lookbackHours: input.lookbackHours,
+    agentId: input.agentId ?? null,
+    truncated,
+    ...report,
+  };
 }
